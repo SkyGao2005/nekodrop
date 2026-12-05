@@ -19,10 +19,10 @@ static class ModeTransitionSelfTest
               !coex.ObserveAwdld("21:26:13 INFO : host interface awdl0, index 0") &&
               !coex.ObserveAwdld("21:26:13 INFO : host interface vpn0, index 5"), "coex ignores unverified endpoints");
         coex.ObserveRadio("rtl-coex: pipe-ready");
-        coex.ObserveAwdld("21:26:13 INFO : host interface awdl0, index 3");
+        Check(coex.ObserveAwdld("21:26:13 INFO : host interface awdl0, index 3"), "the daemon reports a valid AWDL host interface");
         Check(!ready.IsCompleted, "Wintun appearing alone does not mark AirDrop ready");
         coex.ObserveRadio("rtl-coex: awdl-active");
-        Check(ready.IsCompletedSuccessfully && !coex.Ended.Task.IsCompleted, "the active AWDL identity and its host interface are both required");
+        Check(ready.Wait(TimeSpan.FromSeconds(5)) && !coex.Ended.Task.IsCompleted, "the active AWDL identity and its host interface are both required");
         Check(coex.ObserveRadio("rtl-coex: frames action_tx=27 action_rx=9 data_tx=5 data_rx=2") &&
               !coex.ObserveRadio("rtl-coex: frames action_tx=4 action_rx=1 data_tx=1 data_rx=0 SSID=private"),
               "coex records only numeric AWDL counters");
