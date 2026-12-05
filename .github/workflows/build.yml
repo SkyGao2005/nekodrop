@@ -100,6 +100,13 @@ jobs:
             $env:TMP = $originalTmp
             try { [IO.Directory]::Delete($restrictedTemp, $true) } catch { }
           }
+      - name: Test Wi-Fi window and driver hand-back status
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $panel = Start-Process 'build\stage\nekodrop.exe' -ArgumentList '--panel-selftest' -Wait -PassThru -RedirectStandardOutput 'build/panel-test.out' -RedirectStandardError 'build/panel-test.err'
+          Get-Content build/panel-test.out, build/panel-test.err
+          if ($panel.ExitCode -ne 0) { throw "Wi-Fi panel self-test: $($panel.ExitCode)" }
       - name: UI snapshots (sample devices, light and dark)
         shell: pwsh
         run: |

@@ -88,7 +88,7 @@ public sealed partial class Supervisor : IDisposable
     CancellationTokenSource _cts = new();
 
     public RadioState State { get; private set; } = RadioState.Off;
-    public event Action<JsonObject>? Changed;
+    public event Action? Changed;
     public event Action<string>? Log;
 
     public NetMode Mode => _cfg.Mode;
@@ -196,7 +196,7 @@ public sealed partial class Supervisor : IDisposable
         }
     }
 
-    void Publish() => Changed?.Invoke(Snapshot());
+    void Publish() => Changed?.Invoke();
 
     static readonly object LogFileLock = new();
     /// <summary>service.log moves to service.log.1 at this size (the radio adds ~3 lines every 5 s).</summary>

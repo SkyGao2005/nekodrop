@@ -17,11 +17,11 @@ namespace NekoDrop.Service;
 public sealed class ControlPipe(Supervisor sup)
 {
     const string Name = "nekodrop";
-    readonly List<StreamWriter> _clients = [];
+    readonly List<ClientOutput> _clients = [];
 
     public async Task Run(CancellationToken ct)
     {
-        sup.Changed += Broadcast;
+        sup.Changed += () => Broadcast(null);
         sup.Log += line => Broadcast(new JsonObject { ["event"] = "log", ["line"] = line });
         while (!ct.IsCancellationRequested)
         {
@@ -55,11 +55,11 @@ public sealed class ControlPipe(Supervisor sup)
     {
         using var _ = pipe;
         var reader = new StreamReader(pipe, Encoding.UTF8);
-        var writer = new StreamWriter(pipe, new UTF8Encoding(false)) { AutoFlush = true };
+        var writer = new ClientOutput(new StreamWriter(pipe, new UTF8Encoding(false)) { AutoFlush = true }, sup.Snapshot);
         lock (_clients) _clients.Add(writer);
         try
         {
-            await Send(writer, sup.Snapshot());
+            await writer.Send();
             while (!ct.IsCancellationRequested)
             {
                 var line = await reader.ReadLineAsync(ct);
@@ -69,7 +69,7 @@ public sealed class ControlPipe(Supervisor sup)
                 catch (System.Text.Json.JsonException) { continue; }
                 switch ((string?)cmd?["do"])
                 {
-                    case "status": await Send(writer, sup.Snapshot()); break;
+                    case "status": await writer.Send(); break;
                     case "rtl-station-test":
                     case "rtl-coex-test":
                     {
@@ -96,13 +96,13 @@ public sealed class ControlPipe(Supervisor sup)
                             stop.Cancel();
                             result = await test;
                         }
-                        await Send(writer, new JsonObject { ["event"] = coex ? "rtl-coex-result" : "rtl-station-result", ["result"] = result });
+                        await writer.Send(new JsonObject { ["event"] = coex ? "rtl-coex-result" : "rtl-station-result", ["result"] = result });
                         return;
                     }
                     case "client-open": sup.ClientOpened(); break;
                     case "client-quit":
                         sup.ClientQuit();
-                        await Send(writer, new JsonObject { ["event"] = "client-quit" });
+                        await writer.Send(new JsonObject { ["event"] = "client-quit" });
                         break;
                     case "wake": sup.Wake(retry: (bool?)cmd?["retry"] == true, fromBle: (bool?)cmd?["fromBle"] == true); break;
                     case "panel-visible": sup.SetPanelVisible(pipe, (bool?)cmd?["on"] == true); break;
@@ -132,31 +132,31 @@ public sealed class ControlPipe(Supervisor sup)
                         var models = new JsonArray();
                         foreach (var model in CardCatalog.ManualModels)
                             models.Add(new JsonObject { ["key"] = model.Key, ["name"] = model.Name, ["vendor"] = model.VendorId });
-                        await Send(writer, new JsonObject { ["event"] = "cards", ["candidates"] = candidates, ["models"] = models });
+                        await writer.Send(new JsonObject { ["event"] = "cards", ["candidates"] = candidates, ["models"] = models });
                         break;
                     }
                     case "card-manual":
                     {
                         var why = sup.SetManualCard((string?)cmd?["hw"] ?? "", (string?)cmd?["model"] ?? "");
-                        await Send(writer, new JsonObject { ["event"] = "card-manual", ["error"] = why });
+                        await writer.Send(new JsonObject { ["event"] = "card-manual", ["error"] = why });
                         break;
                     }
                     case "wifi-scan": sup.WifiScan((string?)cmd?["ssid"]); break;
                     case "rtl-wifi-scan":
-                        await Send(writer, new JsonObject { ["event"] = "rtl-wifi-scan", ["error"] = sup.RtlWifiScan() });
+                        await writer.Send(new JsonObject { ["event"] = "rtl-wifi-scan", ["error"] = sup.RtlWifiScan() });
                         break;
                     case "rtl-wifi-connect":
-                        await Send(writer, new JsonObject { ["event"] = "rtl-wifi-connect",
+                        await writer.Send(new JsonObject { ["event"] = "rtl-wifi-connect",
                             ["error"] = sup.RtlWifiConnect((string?)cmd?["ssid"], (string?)cmd?["bssid"], (string?)cmd?["password"]) });
                         break;
                     case "rtl-wifi-disconnect":
-                        await Send(writer, new JsonObject { ["event"] = "rtl-wifi-disconnect", ["error"] = sup.RtlWifiDisconnect() });
+                        await writer.Send(new JsonObject { ["event"] = "rtl-wifi-disconnect", ["error"] = sup.RtlWifiDisconnect() });
                         break;
                     case "wifi-connect":
                     {
                         var why = sup.WifiConnect((string?)cmd?["ssid"] ?? "", (string?)cmd?["password"],
                                                   (bool?)cmd?["auto"], (bool?)cmd?["hidden"] ?? false);
-                        await Send(writer, new JsonObject { ["event"] = "wifi-connect", ["ssid"] = (string?)cmd?["ssid"], ["error"] = why });
+                        await writer.Send(new JsonObject { ["event"] = "wifi-connect", ["ssid"] = (string?)cmd?["ssid"], ["error"] = why });
                         break;
                     }
                     case "wifi-disconnect": sup.WifiDisconnect(); break;
@@ -167,33 +167,52 @@ public sealed class ControlPipe(Supervisor sup)
         }
         catch (IOException) { }
         catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { } // An output deadline can close a pending read.
         finally { lock (_clients) _clients.Remove(writer); }
     }
 
-    /// <summary>One write at a time per client: a broadcast and a reply used to
-    /// overlap on the same StreamWriter, which throws (Codex review #34).</summary>
-    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<StreamWriter, SemaphoreSlim> WriteLocks = new();
-
-    static async Task Send(StreamWriter w, JsonObject o)
+    // Capture state only after acquiring this connection's write lock. A delayed
+    // notification or status request can then never send an older snapshot after
+    // the hand-back completion, even when the two originate on different threads.
+    internal sealed class ClientOutput(StreamWriter writer, Func<JsonObject> snapshot)
     {
-        var gate = WriteLocks.GetValue(w, _ => new SemaphoreSlim(1, 1));
-        // A client that stops reading is not waited for forever.
-        if (!await gate.WaitAsync(TimeSpan.FromSeconds(5))) return;
-        // The deadline covers the write too (round 2 #16): a client that stops
-        // reading has its pipe closed instead of holding the lock.
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        try { await w.WriteLineAsync(o.ToJsonString().AsMemory(), cts.Token); }
-        catch (OperationCanceledException) { try { w.BaseStream.Dispose(); } catch (Exception) { } }
-        catch (IOException) { }
-        catch (ObjectDisposedException) { }
-        catch (InvalidOperationException) { }
-        finally { gate.Release(); }
+        static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
+        readonly SemaphoreSlim _write = new(1, 1);
+        int _waitingForState;
+
+        internal async Task Send(JsonObject? message = null, bool coalesceState = false)
+        {
+            // At most one unsolicited refresh waits behind a write. Once it has
+            // the lock, allow another one to queue in case state changes mid-write.
+            if (coalesceState && Interlocked.Exchange(ref _waitingForState, 1) != 0) return;
+            bool entered = await _write.WaitAsync(Deadline);
+            if (coalesceState) Volatile.Write(ref _waitingForState, 0);
+            if (!entered)
+            {
+                // A missed terminal state on a quiet card may have no successor.
+                // Reconnect for a fresh snapshot if a state or reply cannot be sent.
+                if ((string?)message?["event"] != "log") ClosePipe();
+                return;
+            }
+            using var timeout = new CancellationTokenSource(Deadline);
+            try { await writer.WriteLineAsync((message ?? snapshot()).ToJsonString().AsMemory(), timeout.Token); }
+            catch (OperationCanceledException) { ClosePipe(); }
+            catch (IOException) { ClosePipe(); }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { ClosePipe(); }
+            finally { _write.Release(); }
+        }
+
+        void ClosePipe()
+        {
+            try { writer.BaseStream.Dispose(); } catch (IOException) { }
+        }
     }
 
-    void Broadcast(JsonObject o)
+    void Broadcast(JsonObject? message)
     {
-        StreamWriter[] all;
+        ClientOutput[] all;
         lock (_clients) all = [.. _clients];
-        foreach (var w in all) _ = Send(w, (JsonObject)o.DeepClone());
+        foreach (var output in all) _ = output.Send((JsonObject?)message?.DeepClone(), coalesceState: message is null);
     }
 }

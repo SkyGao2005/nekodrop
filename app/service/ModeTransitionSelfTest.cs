@@ -9,6 +9,7 @@ static class ModeTransitionSelfTest
         void Check(bool ok, string why) { if (!ok) failures.Add("mode transition: " + why); }
 
         Check(RtlStationNetworkCheck.SelfTest(), "RTL station scoped DNS reads only IPv4 answers");
+        Check(ControlPipeStateSelfTest.Run().GetAwaiter().GetResult(), "queued status and change notifications send current state");
         failures.AddRange(RtlManagedWifiSelfTest.Run().GetAwaiter().GetResult());
         failures.AddRange(RtlWifiScanSelfTest.Run());
         Check(RtlGatewayTiming.ReplyGaps([12, 45, 72, 184, 218], 80, 160) == (33L, 112L) &&

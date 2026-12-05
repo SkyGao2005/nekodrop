@@ -11,6 +11,7 @@ using System.Text.Json.Nodes;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Threading;
 using Connectivity = Windows.Networking.Connectivity.NetworkInformation;
 
 namespace NekoDrop;
@@ -29,11 +30,15 @@ public partial class WifiWindow : Window
     readonly bool _watchConnectivity;
 
     bool _initialScan;
+    readonly DispatcherTimer _returnCheck = new() { Interval = TimeSpan.FromSeconds(2) };
 
-    public WifiWindow()
+    public WifiWindow() : this(A.Service.RequestStatus) { }
+
+    internal WifiWindow(Action requestStatus)
     {
         InitializeComponent();
         Native.Chrome(this);
+        _returnCheck.Tick += (_, _) => requestStatus();
         NetworkChange.NetworkAddressChanged += OnAddressChanged;
         try
         {
@@ -47,6 +52,7 @@ public partial class WifiWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            _returnCheck.Stop();
             RtlPassword.Clear();
             A.Service.Connected -= OnServiceConnection;
             NetworkChange.NetworkAddressChanged -= OnAddressChanged;
@@ -57,11 +63,19 @@ public partial class WifiWindow : Window
         if (A.Service.CurrentState is { } state) Render(state);
     }
 
-    void OnState(JsonObject o) => Dispatcher.BeginInvoke(() => Render(o));
-
-    void OnServiceConnection(bool up)
+    void OnState(JsonObject _) => Dispatcher.BeginInvoke(() =>
     {
-        if (!up) Dispatcher.BeginInvoke(() => { SetConnectedSsid(""); RtlServiceLost(); });
+        if (A.Service.CurrentState is { } latest) Render(latest);
+    });
+
+    internal void OnServiceConnection(bool up)
+    {
+        if (!up) Dispatcher.BeginInvoke(() =>
+        {
+            if (_closed || A.Service.CurrentState != null) return;
+            SetConnectedSsid("");
+            RtlServiceLost();
+        });
     }
 
     void OnAddressChanged(object? sender, EventArgs e) => Dispatcher.BeginInvoke(RefreshAddress);

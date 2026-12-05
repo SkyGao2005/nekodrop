@@ -2,6 +2,7 @@
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using System.Text.Json.Nodes;
 
 namespace NekoDrop;
 
@@ -88,11 +89,61 @@ static class PanelLifecycleSelfTest
         wifi.Render(sample);
         Check(!wifi.RtlEntry.IsVisible && !wifi.RtlPanel.IsVisible, "unavailable hardware cannot open the C852 panel");
         wifi.Close();
+        CheckRtlReturn(Check);
 
         app.Window!.Hide();
         Pump();
         app.ReleasePanelForTest();
         Console.WriteLine(failures == 0 ? "panel-selftest: OK" : $"panel-selftest: {failures} failure(s)");
         return failures;
+    }
+
+    static void CheckRtlReturn(Action<bool, string> check)
+    {
+        JsonObject Snapshot(string phase, bool restored = false, string error = "") => new()
+        {
+            ["rtlWifiAvailable"] = true, ["rtlWifiState"] = phase,
+            ["rtlWifiRestored"] = restored, ["rtlWifiError"] = error, ["radio"] = "off"
+        };
+        int reads = 0, unexpected = 0;
+        WifiWindow? returning = null;
+        returning = new WifiWindow(() =>
+        {
+            reads++;
+            // The final push was lost. Only a status request returns this snapshot.
+            returning!.Render(Snapshot("idle", restored: true));
+        });
+        returning.Show();
+        returning.Render(Snapshot("restoring"));
+        check(returning.RtlStateLabel.Text == L.T("wifi.rtl.restoring"), "await confirmed driver hand-back");
+
+        var failed = new WifiWindow(() => unexpected++);
+        failed.Render(Snapshot("restoring"));
+        failed.Render(Snapshot("error", error: "restore_failed"));
+        check(failed.RtlStateLabel.Text == L.T("wifi.rtl.restoreError") && failed.RtlRelease.Visibility == Visibility.Visible,
+              "failed hand-back retains its retry action");
+        var disconnected = new WifiWindow(() => unexpected++);
+        disconnected.Render(Snapshot("restoring"));
+        disconnected.OnServiceConnection(false);
+        var closed = new WifiWindow(() => unexpected++);
+        closed.Show();
+        closed.Render(Snapshot("restoring"));
+        closed.Close();
+
+        // Pump the dispatcher for two production timer periods to verify both the
+        // recovery read and that no terminal, disconnected or closed window polls.
+        var frame = new DispatcherFrame();
+        var deadline = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
+        deadline.Tick += (_, _) => frame.Continue = false;
+        deadline.Start();
+        Dispatcher.PushFrame(frame);
+        deadline.Stop();
+        check(reads == 1 && returning.RtlStateLabel.Text == L.T("wifi.rtl.restored"),
+              "a fresh service reply replaces a stale returning label and stops further polls");
+        check(unexpected == 0 && disconnected.RtlStateLabel.Text == L.T("status.connecting"),
+              "a failed return, lost pipe and closed panel stop polling without reporting success");
+        returning.Close();
+        failed.Close();
+        disconnected.Close();
     }
 }

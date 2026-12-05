@@ -30,6 +30,10 @@ public partial class WifiWindow
     bool RenderRtl(JsonObject state)
     {
         bool available = RtlWifi.Available(state);
+        string phase = RtlWifi.State(state);
+        // A missed completion broadcast must not leave the panel waiting.
+        // Poll the service only during hand-back, without inferring ownership from IP.
+        _returnCheck.IsEnabled = phase == "restoring";
         RtlEntry.Visibility = Shown(available);
         LegacySwitchMode.Visibility = Shown(!available);
         WindowsStatus.Text = L.T(available && RtlWifi.NeedsPause(state) ? "wifi.rtl.title" : "wifi.notConcurrent");
@@ -49,7 +53,6 @@ public partial class WifiWindow
 
         _rtlOpen = true; // Keep the panel visible across restore -> idle.
         Concurrent.Visibility = NotConcurrent.Visibility = Visibility.Collapsed;
-        string phase = RtlWifi.State(state);
         string ssid = (string?)state["rtlWifiSsid"] ?? "";
         string error = (string?)state["rtlWifiError"] ?? "";
         bool restored = (bool?)state["rtlWifiRestored"] == true;
@@ -109,6 +112,7 @@ public partial class WifiWindow
 
     void RtlServiceLost()
     {
+        _returnCheck.Stop();
         _pauseRequest = 0;
         _rtlState = null;
         _rtlEditable = false;
@@ -189,7 +193,11 @@ public partial class WifiWindow
 
     void RtlRelease_Click(object sender, RoutedEventArgs e)
     {
-        if (A.Service.TrySend(new JsonObject { ["do"] = "rtl-wifi-disconnect" })) RtlRelease.IsEnabled = false;
+        if (A.Service.TrySend(new JsonObject { ["do"] = "rtl-wifi-disconnect" }))
+        {
+            RtlRelease.IsEnabled = false;
+            A.Service.RequestStatus();
+        }
         else SetRtlMessage(L.T("mode.notSent"));
     }
 
