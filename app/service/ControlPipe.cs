@@ -70,6 +70,33 @@ public sealed class ControlPipe(Supervisor sup)
                 switch ((string?)cmd?["do"])
                 {
                     case "status": await Send(writer, sup.Snapshot()); break;
+                    case "rtl-station-test":
+                    {
+                        bool elevated = false;
+                        try
+                        {
+                            pipe.RunAsClient(() =>
+                            {
+                                using var identity = WindowsIdentity.GetCurrent(ifImpersonating: true);
+                                elevated = identity != null && new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+                            });
+                        }
+                        catch (UnauthorizedAccessException) { }
+                        var result = "administrator_required";
+                        if (elevated)
+                        {
+                            using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            var test = Task.Run(() => sup.TestRtlStation(stop.Token));
+                            // This one-shot command owns its connection; EOF (or a cancel line)
+                            // interrupts the test and the supervisor hands Windows the card back.
+                            var closed = reader.ReadLineAsync(stop.Token).AsTask();
+                            await Task.WhenAny(test, closed);
+                            stop.Cancel();
+                            result = await test;
+                        }
+                        await Send(writer, new JsonObject { ["event"] = "rtl-station-result", ["result"] = result });
+                        return;
+                    }
                     case "client-open": sup.ClientOpened(); break;
                     case "client-quit":
                         sup.ClientQuit();

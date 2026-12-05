@@ -8,6 +8,26 @@ static class ModeTransitionSelfTest
         var failures = new List<string>();
         void Check(bool ok, string why) { if (!ok) failures.Add("mode transition: " + why); }
 
+        Check(RtlStationNetworkCheck.SelfTest(), "RTL station scoped DNS reads only IPv4 answers");
+        const string tap = "{12345678-1234-1234-1234-123456789abc}", airMac = "02:11:22:33:44:55";
+        var station = new Wlan.Network("IEEE", "02:01:02:03:04:05", 149, "WPA2-Personal", "password", null, false);
+        const string expectedPmk = "F42C6FC52DF0EBEF9EBB4B90B38A5F902E83FE1B135A70E23AED762E9710A12E";
+        string? Sta(Wlan.Network n) => Supervisor.RtlTestConfig(n, tap, airMac);
+        Check(Sta(station) == $"ssid=IEEE\nbssid=02:01:02:03:04:05\nchannel=149\npsk={expectedPmk}\ntap={tap}\nmac={airMac}\n\n",
+              "station bench sends the WPA2 test-vector PMK and exact six fields on stdin");
+        Check(Sta(station with { Ssid = " 家用=测试 ", PskHex = expectedPmk, Passphrase = null })?.StartsWith("ssid= 家用=测试 \n") == true,
+              "station bench keeps non-ASCII SSIDs, equals and significant whitespace");
+        foreach (var invalid in new[] { station with { Security = "WPA3" }, station with { Open = true },
+                     station with { Ssid = "x\npsk=bad" }, station with { Ssid = new string('家', 11) },
+                     station with { Channel = 100 }, station with { Bssid = "FF:FF:FF:FF:FF:FF" },
+                     station with { Passphrase = null, PskHex = new string('z', 64) } })
+            Check(Sta(invalid) is null, "station bench accepted an unsupported or malformed connection");
+        Check(Supervisor.RtlTestConfig(station, tap + "\n", airMac) is null &&
+              Supervisor.RtlTestConfig(station, tap, "00:00:00:00:00:00") is null, "station bench validates both interfaces");
+        Check(Supervisor.RtlTestError("rtl-sta: error=tap-start") &&
+              !Supervisor.RtlTestError("rtl-sta: error=tap-start SSID=private") &&
+              !Supervisor.RtlTestError("rtl-sta: error=unsupported-value"), "station bench reports only fixed error codes");
+
         var profile = CardCatalog.MatchActive(@"PCI\VEN_14C3&DEV_7925")!;
         var native = new Card.Info(@"PCI\MT7925\A", profile.HardwareId, "mtkwl6ex", @"C:\Windows\INF\oem42.inf",
                                    profile, "OEM", Started: true);

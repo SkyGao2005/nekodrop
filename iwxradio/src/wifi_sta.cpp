@@ -193,6 +193,18 @@ const char *WifiStation::state_name() const {
   return "?";
 }
 
+WifiStation::~WifiStation() {
+  SecureZeroMemory(_cfg.psk_hex.data(), _cfg.psk_hex.size());
+  SecureZeroMemory(_cfg.passphrase.data(), _cfg.passphrase.size());
+  SecureZeroMemory(_pmk, sizeof(_pmk));
+  SecureZeroMemory(_ptk, sizeof(_ptk));
+  SecureZeroMemory(_tptk, sizeof(_tptk));
+  SecureZeroMemory(_gtk, sizeof(_gtk));
+  SecureZeroMemory(_gtk_in_fw, sizeof(_gtk_in_fw));
+  SecureZeroMemory(_igtk, sizeof(_igtk));
+  SecureZeroMemory(_igtk_in_fw, sizeof(_igtk_in_fw));
+}
+
 bool WifiStation::start(const StaConfig &cfg, std::string &error) {
   _cfg = cfg;
   if (!_cfg.open) {
@@ -263,6 +275,7 @@ void WifiStation::reset_join_state() {
   _keys_installed = _ptk_ready = _replay_valid = _rekey = _ptk_installed = _m4_unsent = false;
   _install_at = 0;
   _gtk_len = 0;
+  _gtk_rsc = 0;
   _gtk_in_fw_valid = false;
   _last_reply.clear();
   _addba_answers.clear();
@@ -302,6 +315,11 @@ const char *WifiStation::akm_name() const {
 std::string WifiStation::choose_akm() {
   _pmf = false;
   const auto has = [&](unsigned akm) { return (_ap_akms >> akm) & 1; };
+  if (_cfg.wpa2_psk_only) {
+    if (!_beacon_seen) return "no beacon or probe response from the selected access point";
+    if (!_ap_rsn || !_ap_pairwise_ccmp || !has(2) || _ap_mfpr)
+      return "the selected access point does not offer WPA2-PSK/CCMP with optional or disabled PMF";
+  }
   if (_cfg.open) {
     _akm = Akm::None;
     if (_beacon_seen && _ap_rsn && has(18)) {
@@ -337,8 +355,11 @@ std::string WifiStation::choose_akm() {
 /* The group key into the firmware, unless that very key is already there:
  * a reinstall resets its sequence counters for nothing (round 2 #1). */
 bool WifiStation::install_gtk() {
-  if (_gtk_in_fw_valid && _gtk_in_fw_idx == _gtk_index && std::memcmp(_gtk_in_fw, _gtk, 16) == 0) return true;
-  if (!_dev.sta_set_key(true, _gtk_index, _gtk)) return false;
+  if (_gtk_in_fw_valid && _gtk_in_fw_idx == _gtk_index && std::memcmp(_gtk_in_fw, _gtk, 16) == 0) {
+    _dev.sta_advance_group_rsc(_gtk_index, _gtk_rsc);
+    return true;
+  }
+  if (!_dev.sta_set_group_key(_gtk_index, _gtk, _gtk_rsc)) return false;
   std::memcpy(_gtk_in_fw, _gtk, 16);
   _gtk_in_fw_idx = static_cast<uint8_t>(_gtk_index);
   _gtk_in_fw_valid = true;
@@ -474,6 +495,10 @@ void WifiStation::learn_beacon(const uint8_t *f, size_t len) {
       _ap_wmm = true;
     }
     i += 2 + n;
+  }
+  if (_cfg.legacy_rates_only) {
+    _ap_ht = _ap_vht = false;
+    _ap_width = 20;
   }
   for (uint8_t r : _ap_rates)
     if (r == 0xfb) _ap_h2e_only = true; /* BSS membership selector 123: SAE hash-to-element only */
@@ -1330,7 +1355,7 @@ bool WifiStation::derive_ptk(const uint8_t anonce[32], uint8_t out[48]) {
 /* EAPOL-Key layout (12.7.2): version, type 3, length; descriptor 2; key info
  * at 5; key length 7; replay 9; nonce 17; IV 49; RSC 65; reserved 73; MIC 81;
  * data length 97; data 99. */
-bool WifiStation::take_gtk(const std::vector<uint8_t> &plain) {
+bool WifiStation::take_gtk(const std::vector<uint8_t> &plain, uint64_t rsc) {
   for (size_t i = 0; i + 2 <= plain.size();) {
     const uint8_t id = plain[i], n = plain[i + 1];
     if (id == 0xdd && n == 0) break; /* padding */
@@ -1339,6 +1364,7 @@ bool WifiStation::take_gtk(const std::vector<uint8_t> &plain) {
     if (id == 0xdd && n == 6 + 16 && std::memcmp(&plain[i + 2], kRsnOui, 3) == 0 && plain[i + 5] == 1) {
       _gtk_index = plain[i + 6] & 3;
       _gtk_len = 16;
+      _gtk_rsc = rsc;
       std::memcpy(_gtk, &plain[i + 8], 16);
       return true;
     }
@@ -1510,7 +1536,7 @@ void WifiStation::handle_eapol(const uint8_t *body, size_t len, bool encrypted) 
       std::vector<uint8_t> plain;
       if (!crypto::aes_unwrap(kck() + 16, 16, key_data, data_len, plain))
         return fail("could not unwrap the group key");
-      if (!take_gtk(plain)) return fail("message 3/4 carries no usable group key");
+      if (!take_gtk(plain, le48(body + 65))) return fail("message 3/4 carries no usable group key");
       take_igtk(plain);
       if (_pmf && !_igtk_valid) _log("station: message 3/4 carries no integrity group key");
     }
@@ -1541,7 +1567,7 @@ void WifiStation::handle_eapol(const uint8_t *body, size_t len, bool encrypted) 
      * silently cut broadcasts (ARP, DHCP). */
     std::vector<uint8_t> plain;
     if (!(info & kKeyEncryptedData) || !crypto::aes_unwrap(_ptk + 16, 16, key_data, data_len, plain) ||
-        !take_gtk(plain))
+        !take_gtk(plain, le48(body + 65)))
       return fail("the group key update could not be read");
     take_igtk(plain);
     if (!install_gtk()) return fail("the firmware refused the new group key");

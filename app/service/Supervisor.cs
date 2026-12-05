@@ -14,7 +14,7 @@ namespace NekoDrop.Service;
 /// there (the move waits until nothing is transferring); fall back to 6 if
 /// the 5 GHz channel stays passive.
 /// </summary>
-public sealed class Supervisor : IDisposable
+public sealed partial class Supervisor : IDisposable
 {
     public enum RadioState { Off, Starting, On, Error }
 
@@ -134,6 +134,7 @@ public sealed class Supervisor : IDisposable
             return new JsonObject
             {
                 ["event"] = "state",
+                ["rtlStationTestProtocol"] = 1,
                 ["radio"] = State.ToString().ToLowerInvariant(),
                 ["mode"] = _cfg.Mode.ToString().ToLowerInvariant(),
                 ["modeChanging"] = _queuedStart == _wifiEpoch || _stoppingEpoch == _wifiEpoch || _stationModeEpoch == _wifiEpoch,
@@ -804,7 +805,7 @@ public sealed class Supervisor : IDisposable
         int epoch;
         lock (_lock)
         {
-            if (_cts.IsCancellationRequested || _cfg.PausedAfterQuit || (wake && _cfg.Mode == NetMode.Off)) return;
+            if (_stationTest || _cts.IsCancellationRequested || _cfg.PausedAfterQuit || (wake && _cfg.Mode == NetMode.Off)) return;
             if (_quitHandBackEpoch == _wifiEpoch)
             {
                 // A quick reopen can request Wi-Fi before the native driver has finished starting.
@@ -2293,9 +2294,9 @@ public sealed class Supervisor : IDisposable
         }
     }
 
-    void TakeCard()
+    void TakeCard(Card.Info? selected = null, CancellationToken? stationTest = null)
     {
-        var card = Card.Find() ?? throw new InvalidOperationException(
+        var card = selected ?? Card.Find() ?? throw new InvalidOperationException(
             "no supported Wi-Fi card found (Settings > Wi-Fi card lets you choose the model by hand)");
         _takenCard = card;
         if (Card.PendingBind(card.HardwareId) is not null)
@@ -2347,7 +2348,7 @@ public sealed class Supervisor : IDisposable
         // The proxy's device interface appears once the UMDF host has started.
         for (int i = 0; i < 300; i++)
         {
-            if (!_wanted) return;
+            if (stationTest?.IsCancellationRequested ?? !_wanted) return;
             var now = Card.Find(card.InstanceId);
             if (now is { Started: true } && Card.PendingBind(card.HardwareId) is null && Card.TakenByProxy(now)) return;
             Thread.Sleep(100);
@@ -2694,7 +2695,8 @@ public sealed class Supervisor : IDisposable
     /// <summary>The card runs nekodrop's kernel Wi-Fi driver (nekodrop-wlan.sys).</summary>
     static bool KernelDriver => Card.Find() is { } k && Card.ByKernelDriver(k);
 
-    bool EnsureVendorDriver(bool reconnect = false, bool resetCard = true, int epoch = -1, Task? tapRelease = null)
+    bool EnsureVendorDriver(bool reconnect = false, bool resetCard = true, int epoch = -1, Task? tapRelease = null,
+                            string? preferredSsid = null)
     {
         lock (_lock) _vendorDriverReturned = false;
         if (_takenCard is { } taken && DeferPendingBind(taken, epoch)) return false;
@@ -2719,7 +2721,7 @@ public sealed class Supervisor : IDisposable
                 catch (Exception e) { Say("Wi-Fi: " + e.Message); }
             }
             return ConfirmVendorDriver(card, card.InfPath, reconnect, epoch, tapRelease,
-                                       reconnect && resetCard ? null : card);
+                                       reconnect && resetCard ? null : card, preferredSsid);
         }
         var vendor = card.Profile.VendorName;
         if (_cfg.VendorInf == "" || !File.Exists(_cfg.VendorInf))
@@ -2777,7 +2779,7 @@ public sealed class Supervisor : IDisposable
             Card.Bind(card.HardwareId, fullInf);
             Say($"Wi-Fi: driver binding returned after {bindWatch.ElapsedMilliseconds} ms");
             if (DeferPendingBind(card, epoch)) return false;
-            var confirmed = ConfirmVendorDriver(card, fullInf, reconnect, epoch, tapRelease);
+            var confirmed = ConfirmVendorDriver(card, fullInf, reconnect, epoch, tapRelease, preferredSsid: preferredSsid);
             if (confirmed && !reconnect)
                 _ = Task.Run(() => WlanBackup.Restore(Say, TimeSpan.FromSeconds(60), card.InstanceId));
             return confirmed;
@@ -2785,7 +2787,8 @@ public sealed class Supervisor : IDisposable
         catch (Exception e) { Say("giving the card back failed: " + e.Message); return false; }
     }
 
-    bool ConfirmVendorDriver(Card.Info target, string inf, bool reconnect, int epoch, Task? tapRelease, Card.Info? observed = null)
+    bool ConfirmVendorDriver(Card.Info target, string inf, bool reconnect, int epoch, Task? tapRelease,
+                             Card.Info? observed = null, string? preferredSsid = null)
     {
         var elapsed = Stopwatch.StartNew();
         do
@@ -2819,7 +2822,7 @@ public sealed class Supervisor : IDisposable
                     if (epoch < 0 || epoch == Volatile.Read(ref _wifiEpoch))
                     {
                         if (reconnectAllowed)
-                            ReconnectWindowsWifi(target.InstanceId, resetOnFailure: true, epoch: epoch);
+                            ReconnectWindowsWifi(target.InstanceId, resetOnFailure: true, epoch: epoch, preferredSsid: preferredSsid);
                         else
                             _ = Task.Run(() => WlanBackup.Restore(Say, TimeSpan.FromSeconds(60), target.InstanceId, token));
                     }
@@ -2889,10 +2892,10 @@ public sealed class Supervisor : IDisposable
     }
 
     /// <summary>Gives the card back, then asks Windows to join its default saved Wi-Fi.</summary>
-    void ReconnectWindowsWifi(string instanceId, bool resetOnFailure = false, int epoch = -1)
+    void ReconnectWindowsWifi(string instanceId, bool resetOnFailure = false, int epoch = -1, string? preferredSsid = null)
     {
         if (string.IsNullOrEmpty(instanceId)) return;
-        var preferred = _net?.Ssid;
+        var preferred = preferredSsid ?? _net?.Ssid;
         if (string.IsNullOrWhiteSpace(preferred))
         {
             // Taking the card can make Wlan.Current fail on some adapters even
@@ -2908,7 +2911,7 @@ public sealed class Supervisor : IDisposable
             if (!string.IsNullOrEmpty(preferred))
                 Say($"Wi-Fi: no current network read; preferring the last used \"{preferred}\"");
         }
-        if (_userOff)
+        if (_userOff && preferredSsid is null)
         {
             Say("Wi-Fi: not reconnecting after AirDrop: Wi-Fi was disconnected in nekodrop");
             return;
@@ -2960,7 +2963,7 @@ public sealed class Supervisor : IDisposable
         }
     }
 
-    Process Spawn(string exe, IEnumerable<string> args, Action<string> onLine)
+    Process Spawn(string exe, IEnumerable<string> args, Action<string> onLine, System.Text.Encoding? inputEncoding = null)
     {
         var psi = new ProcessStartInfo(exe)
         {
@@ -2969,6 +2972,7 @@ public sealed class Supervisor : IDisposable
             RedirectStandardError = true,
             RedirectStandardOutput = true,
             RedirectStandardInput = true,
+            StandardInputEncoding = inputEncoding,
             WorkingDirectory = Path.GetDirectoryName(exe)!,
         };
         foreach (var a in args) psi.ArgumentList.Add(a);

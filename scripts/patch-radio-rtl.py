@@ -310,6 +310,11 @@ text = edit(text, 'final RX counters', '  receiver.join();',
             """  receiver.join();
   if (session.rx.active.load(std::memory_order_relaxed))
     session.rx.report(logger, GetCurrentProcessId(), channel, "end");""")
+text = edit(text, 'standalone station entry', 'int main(int argc, char **argv) {', '''int run_rtl_sta();
+
+int main(int argc, char **argv) {
+  if (argc >= 2 && std::string_view(argv[1]) == "--sta-only")
+    return argc == 2 ? run_rtl_sta() : 2;''')
 radio.write_text(text, encoding='utf-8')
 (radio.parent / 'rtl_rx_stats.h').write_bytes((assets / 'rtl_rx_stats.h').read_bytes())
 
@@ -342,6 +347,13 @@ else:
     print('radio/CMakeLists.txt: enabled DEVOURER_KESTREL_8852B for RTL8852BE')
 
 ctext = cmake.read_text(encoding='utf-8')
+station_target = 'winawdl_radio_program(winawdl_radio winawdl_radio.cpp radio_link.h)'
+ctext = edit(ctext, 'standalone station target', station_target, station_target + '''
+if(NOT NEKODROP_ROOT)
+    get_filename_component(NEKODROP_ROOT "${WINAWDL_ROOT}/../.." ABSOLUTE)
+endif()
+add_subdirectory("${NEKODROP_ROOT}/scripts/rtl-sta" rtl-sta)
+target_link_libraries(winawdl_radio PRIVATE rtl_station)''')
 original = 'add_executable(block_ack_test tests/block_ack_test.cpp block_ack.h)'
 ctext = edit(ctext, 'offline RX test', original, original + """
 add_executable(rtl_rx_test tests/rtl_rx_test.cpp)

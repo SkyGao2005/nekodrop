@@ -32,6 +32,9 @@ struct StaConfig {
   std::string passphrase; /* 8-63 characters, or empty with `psk_hex` or `open` */
   std::string psk_hex;    /* 64 hex digits */
   bool open = false;
+  /* The standalone RTL bench must hear a WPA2-PSK/CCMP BSS before joining. */
+  bool wpa2_psk_only = false;
+  bool legacy_rates_only = false; /* A fixed 20 MHz backend without HT/VHT negotiation. */
   std::string tap;        /* TAP adapter name or GUID; empty: the first */
   unsigned max_width = 80;
   /* Receive Block Ack sessions with the AP. Unset: the active backend
@@ -59,6 +62,7 @@ public:
   enum class State { Idle, Listening, Authenticating, Associating, Handshake, Running, Failed };
 
   WifiStation(StaDevice &dev, Logger log) : _dev(dev), _log(std::move(log)) {}
+  ~WifiStation();
 
   bool start(const StaConfig &cfg, std::string &error);
   /* Whether a received frame belongs to the station (our BSS). */
@@ -153,7 +157,7 @@ private:
    * during a rekey, else the one in use. */
   const uint8_t *kck() const { return _rekey ? _tptk : _ptk; }
   /* The GTK KDE from unwrapped key data: a 16-byte CCMP key, else false. */
-  bool take_gtk(const std::vector<uint8_t> &plain);
+  bool take_gtk(const std::vector<uint8_t> &plain, uint64_t rsc);
   /* The IGTK KDE (PMF), if the key data carries one. */
   void take_igtk(const std::vector<uint8_t> &plain);
   bool mic_ok(const uint8_t *eapol, size_t len, const uint8_t *key = nullptr);
@@ -238,6 +242,7 @@ private:
   bool _replay_valid = false, _keys_installed = false, _ptk_ready = false;
   uint64_t _install_at = 0;
   uint8_t _gtk[32] = {};
+  uint64_t _gtk_rsc = 0;
   unsigned _gtk_len = 0, _gtk_index = 1;
   std::vector<uint8_t> _rsn_ie;
 

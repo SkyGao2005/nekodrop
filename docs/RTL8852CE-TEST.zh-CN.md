@@ -52,3 +52,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$report" -OutDir "$runD
 | OWL → Windows | `owl_ok_data`、`owl_ignore_data`、`owl_error_data` 和 `owl_nomem_data` 按 802.11 Data 帧计数；`owl_ethernet` 按解包得到的以太网帧计数；`wintun_ok/fail` 按提交至主机的 IPv6 包计数。聚合和合并会改变数量。若主机提交增长、列表仍为空，接着核对同一时间的 mDNS 和 AirDrop 引擎记录。 |
 
 这些计数包含同一信道上的其他设备。实机发现与传输结果以两端操作记录和文件校验为准。
+
+## 用 RTL8852CE 单独连接路由器
+
+测试分支提供一次性的 Wi-Fi 客户端实验。服务以当前 Windows 连接的路由器、主信道和已保存的 WPA2-Personal（AES）配置发起连接，测试期间暂停 AirDrop。普通模式菜单仍按原厂 Wi-Fi、按需 AirDrop 的方式工作。
+
+1. 安装与脚本同一提交的 Windows 测试包。右键托盘猫头，选“联网方式 → 暂停 AirDrop”，等 Windows 重新连上你有权测试的路由器。
+2. 将 `scripts/test-rtl-station.cmd` 和 `scripts/test-rtl-station.ps1` 放在同一目录，双击 CMD，同意管理员提示。测试只针对 RTL8852CE 和当前 WLAN，凭据通过本机子进程的标准输入传递。
+3. 确认开始后等待结果。状态按监听、认证、关联、密钥握手、连接依次记录。连接建立后，服务检查指定 TAP 的 IPv4 地址、网关回应、DNS 和 HTTPS。HTTPS 请求使用该 TAP 的本地地址及接口索引。桌面生成带时间的 `nekodrop-station-*.txt`。
+4. 程序结束后检查 Windows Wi-Fi 和网页访问。异常退出时也保留桌面记录。原厂驱动恢复工具位于开始菜单“nekodrop - restore Windows Wi-Fi”。
+
+首版实验使用 20 MHz、WPA2-Personal/AES 及非 DFS 主信道，WPA3、强制 PMF 和企业认证仍待实现或验证。结果中的 `state=connected` 表示 Wi-Fi 密钥已安装；`ifindex`、`dhcp`、`gateway`、`dns` 和 `https` 分别记录数据路径的实测结果。同信道及跨信道 AirDrop 并发需要后续独立验收。
