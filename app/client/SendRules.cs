@@ -86,20 +86,30 @@ static class SendRules
         }
     }
 
-    public static string FailureStatus(string reason, IEnumerable<string> paths) => reason switch
+    public static string FailureStatus(string reason, string? stage) => reason switch
     {
         "not_a_file" => L.T("send.unsupportedType"),
         "not_a_link" => L.T("send.unsupportedType"),
         "same_name" => L.T("send.sameNameShort"),
         "unreadable" => L.T("send.unreadableShort"),
-        _ => L.F("send.genericFailure", reason),
+        _ => DescribeFailure(reason, stage),
     };
 
-    public static string FailureDetail(string reason, IEnumerable<string> paths)
+    public static string FailureDetail(string reason, string? stage, IEnumerable<string> paths)
     {
         var problem = FromEngine(reason, paths);
-        return problem is null ? L.F("send.genericFailure", reason) : problem.Lead + "\n" + problem.Body;
+        return problem is null ? DescribeFailure(reason, stage) : problem.Lead + "\n" + problem.Body;
     }
+
+    static string DescribeFailure(string reason, string? stage) => (reason, stage) switch
+    {
+        ("no_answer", "tcp") => L.T("send.connectTimeout"),
+        ("no_answer", "tls") => L.T("send.secureTimeout"),
+        ("no_answer", "ask_send") => L.T("send.requestTimeout"),
+        ("no_answer", "ask_wait" or "ask_read") => L.T("send.replyTimeout"),
+        ("no_answer", _) => L.T("send.noAnswer"),
+        _ => L.F("send.genericFailure", reason),
+    };
 
     static SendProblem ProblemFor(string path)
     {

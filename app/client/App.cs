@@ -2254,7 +2254,8 @@ public sealed class App : Application
                 var isAirDropSend = IsAirDropPeer(info.DeviceId);
                 if (isAirDropSend && state is "sending" or "finishing" && _airDropActive.Add(id))
                     SyncMtaRadioYield();
-                var failure = state == "failed" ? SendRules.FailureStatus(reason, info.Files) : "";
+                var stage = (string?)o["stage"];
+                var failure = state == "failed" ? SendRules.FailureStatus(reason, stage) : "";
                 if (d is not null)
                 {
                     d.State = state is "done" ? "sent" : state ?? "";
@@ -2300,7 +2301,7 @@ public sealed class App : Application
                     var sentUrls = info.Files.Count > 0 && info.Files.All(SendRules.IsSendableUrl);
                     var firstName = info.Files.Count > 0 ? SendRules.Name(info.Files[0]) : L.T("what.some");
                     var summary = info.Files.Count <= 1 ? firstName : L.F("send.summary", firstName, info.Files.Count, info.Files.Count - 1);
-                    var failureDetail = state == "failed" ? SendRules.FailureDetail(reason, info.Files) : "";
+                    var failureDetail = state == "failed" ? SendRules.FailureDetail(reason, stage, info.Files) : "";
                     var targetName = d?.Name ?? info.DeviceName;
                     AddHistory(new TransferRecord
                     {

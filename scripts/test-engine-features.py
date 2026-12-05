@@ -244,6 +244,50 @@ class SendAskRetryTests(unittest.TestCase):
         sending._watches['s1'] = watch
         return sending, watch, events, looking
 
+    def test_timeout_identifies_stage_of_selected_send(self):
+        peer = SimpleNamespace(address='fe80::1', port=8770, name='iPhone')
+        ask_stages = ('tcp', 'tls', 'ask_send', 'ask_wait', 'ask_read')
+        upload_stages = ('upload_send', 'upload_wait', 'upload_read')
+        for urls in (None, ['https://example.org/']):
+            files = [] if urls else sender.outgoing([__file__])
+            for stage in ask_stages + (() if urls else upload_stages):
+                with self.subTest(stage=stage, urls=bool(urls)):
+                    sending, watch, events, _ = self._make_sending(peer)
+                    sending.context = mock.Mock()
+                    sock = mock.Mock()
+                    ok = SimpleNamespace(status=200, read=lambda: b'')
+                    timeout = TimeoutError('simulated network timeout')
+                    read_timeout = SimpleNamespace(status=200, read=mock.Mock(side_effect=timeout))
+                    if stage == 'tcp':
+                        sock.connect.side_effect = timeout
+                    elif stage == 'tls':
+                        sending.context.wrap_socket.side_effect = timeout
+                    # Keep Connection.connect, post_plist and both delivery paths real.
+                    # Only replace I/O at the socket and HTTP boundaries.
+                    request = mock.Mock(side_effect=[
+                        timeout if stage == 'ask_send' else None,
+                        timeout if stage == 'upload_send' else None,
+                    ])
+                    response = mock.Mock(side_effect=[
+                        {'ask_wait': timeout, 'ask_read': read_timeout}.get(stage, ok),
+                        {'upload_wait': timeout, 'upload_read': read_timeout}.get(stage, ok),
+                    ])
+                    with mock.patch.object(sender.socket, 'socket', return_value=sock), \
+                            mock.patch.object(sender.Connection, 'request', request), \
+                            mock.patch.object(sender.Connection, 'getresponse', response):
+                        sending._run(watch, peer, files, 1, urls=urls)
+
+                    reason = 'stalled' if stage in upload_stages else 'no_answer'
+                    events.say.assert_any_call('send', id='s1', state='failed', total=100,
+                                               reason=reason, stage=stage)
+                    self.assertEqual(watch.was_accepted, stage in upload_stages)
+                    sock.connect.assert_called_once_with((peer.address, peer.port, 0, 1))
+                    paths = [call.args[1] for call in request.call_args_list]
+                    expected_paths = [] if stage in ('tcp', 'tls') else ['/Ask']
+                    if stage in upload_stages:
+                        expected_paths.append('/Upload')
+                    self.assertEqual(paths, expected_paths)
+
     def test_retries_remote_disconnected_before_ask_accepted(self):
         peer = SimpleNamespace(address='fe80::1', port=8770, name='iPhone')
         sending, watch, events, looking = self._make_sending(peer)

@@ -229,15 +229,15 @@ FOLLOW = [
 ]
 engine = pathlib.Path(sys.argv[1]) / 'engine.py'
 text = engine.read_text(encoding='utf-8')
-changed = False
-for old, new in FOLLOW:
-    if new in text:
-        continue
-    if text.count(old) != 1:
-        sys.exit('engine.py: a line the receiver-follow patch needs moved; update patch-engine.py')
-    text = text.replace(old, new, 1)
-    changed = True
-if changed:
+# Later patches extend the worker and its watch constructor. This definition
+# is written in the same file update as those original patches and survives both.
+if 'FOLLOW_SECONDS = 15  # nekodrop: wait for a receiver that announces itself again' not in text:
+    for old, new in FOLLOW:
+        if new in text:
+            continue
+        if text.count(old) != 1:
+            sys.exit('engine.py: a line the receiver-follow patch needs moved; update patch-engine.py')
+        text = text.replace(old, new, 1)
     engine.write_text(text, encoding='utf-8')
     print('engine: follows receivers that come back')
 
@@ -2379,3 +2379,57 @@ _hook('engine.py', [
         '                               self.scope, urls=urls or None)' + NL,
     ),
 ], 'sender.deliver_urls(', 'native AirDrop URL sending')
+
+# Keep the socket exception (and therefore the existing retry policy). An HTTP
+# request can reconnect under the hood; retain the innermost failing operation.
+_hook('sender.py', [
+    ('class Connection(http.client.HTTPConnection):', '''def _send_step(stage, operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except TimeoutError as error:
+        if not hasattr(error, 'send_stage'):
+            error.send_stage = stage
+        raise
+
+
+class Connection(http.client.HTTPConnection):'''),
+    ('            sock.connect((self.host, self.port, 0, self.scope))',
+     "            _send_step('tcp', sock.connect, (self.host, self.port, 0, self.scope))"),
+    ('            self.sock = self.context.wrap_socket(sock)',
+     "            self.sock = _send_step('tls', self.context.wrap_socket, sock)"),
+    ('''    connection.request('POST', path, body=plistlib.dumps(value, fmt=plistlib.FMT_BINARY),
+                       headers={**HEADERS, 'Content-Type': 'application/octet-stream'})
+    response = connection.getresponse()
+    return response.status, response.read()''',
+     '''    prefix = 'ask' if path == '/Ask' else 'discover'
+    _send_step(prefix + '_send', connection.request, 'POST', path,
+               body=plistlib.dumps(value, fmt=plistlib.FMT_BINARY),
+               headers={**HEADERS, 'Content-Type': 'application/octet-stream'})
+    response = _send_step(prefix + '_wait', connection.getresponse)
+    return response.status, _send_step(prefix + '_read', response.read)'''),
+    ('''        connection.request('POST', '/Upload', body=archive_body(files, progress),
+                           headers={**HEADERS, 'TotalBytes': str(total),
+                                    'Content-Type': 'application/x-dvzip',
+                                    'TransferID': transfer_id},
+                           encode_chunked=True)
+        watch.uploaded()
+        response = connection.getresponse()
+        response.read()''',
+     '''        _send_step('upload_send', connection.request, 'POST', '/Upload',
+                   body=archive_body(files, progress),
+                   headers={**HEADERS, 'TotalBytes': str(total),
+                            'Content-Type': 'application/x-dvzip', 'TransferID': transfer_id},
+                   encode_chunked=True)
+        watch.uploaded()
+        response = _send_step('upload_wait', connection.getresponse)
+        _send_step('upload_read', response.read)'''),
+], 'def _send_step(', 'tag timed-out transfer operations')
+
+_hook('engine.py', [
+    ('''        except TimeoutError:
+            watch.state('failed', reason='stalled' if watch.was_accepted else 'no_answer')''',
+     '''        except TimeoutError as error:
+            stage = getattr(error, 'send_stage', None)
+            watch.state('failed', reason='stalled' if watch.was_accepted else 'no_answer',
+                        **({'stage': stage} if stage else {}))'''),
+], "getattr(error, 'send_stage', None)", 'include timeout stage in the failed send event')
