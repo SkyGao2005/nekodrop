@@ -78,13 +78,23 @@ static class PanelLifecycleSelfTest
         Check(wifi.RtlPanel.IsVisible && wifi.RtlScan.IsEnabled, "C852 entry opens the network picker without taking the adapter");
         wifi.Close();
         var tray = new TrayMenu();
+        tray.ShowAt(new Point(SystemParameters.WorkArea.Right, SystemParameters.WorkArea.Bottom));
         tray.WifiItem.RaiseEvent(new RoutedEventArgs(click));
         wifi = app.Windows.OfType<WifiWindow>().Single();
         sample["rtlWifiState"] = "connected";
         sample["rtlWifiSsid"] = "test-network";
         wifi.Render(sample);
-        Check(wifi.RtlPanel.IsVisible && wifi.RtlStateLabel.Text.Contains("test-network", StringComparison.Ordinal) &&
-              wifi.RtlRelease.IsVisible && !wifi.RtlPicker.IsVisible, "tray reopens confirmed RTL Wi-Fi with a release action");
+        // Render reveals a previously collapsed ScrollViewer. Its content presenter
+        // attaches the button to the visual tree during WPF's next layout pass.
+        wifi.UpdateLayout();
+        Pump();
+        Check(wifi.IsVisible && PresentationSource.FromVisual(wifi) != null, "tray click shows the Wi-Fi window");
+        Check(wifi.RtlPanel.IsVisible, "the confirmed RTL connection opens its panel without a second click");
+        Check(wifi.RtlStateLabel.IsVisible && wifi.RtlStateLabel.Text.Contains("test-network", StringComparison.Ordinal),
+              $"the visible connection label includes the SSID (text={wifi.RtlStateLabel.Text}, visible={wifi.RtlStateLabel.IsVisible})");
+        Check(wifi.RtlRelease.IsVisible && wifi.RtlRelease.IsEnabled,
+              $"the connected panel offers release (visibility={wifi.RtlRelease.Visibility}, visible={wifi.RtlRelease.IsVisible}, enabled={wifi.RtlRelease.IsEnabled})");
+        Check(wifi.RtlPicker.Visibility == Visibility.Collapsed && !wifi.RtlPicker.IsVisible, "a confirmed connection hides the network picker");
         sample["rtlWifiAvailable"] = false;
         wifi.Render(sample);
         Check(!wifi.RtlEntry.IsVisible && !wifi.RtlPanel.IsVisible, "unavailable hardware cannot open the C852 panel");
