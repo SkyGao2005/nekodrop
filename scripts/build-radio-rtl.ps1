@@ -73,4 +73,6 @@ foreach ($test in 'block_ack_test.exe', 'reorder_buffer_test.exe', 'outgoing_ses
 
 $exe = Join-Path $build 'winawdl_radio.exe'
 if (-not (Test-Path $exe)) { throw "expected binary missing: $exe" }
+& python -I "$PSScriptRoot\rtl-sta\check-sta-cli.py" $exe
+if ($LASTEXITCODE -ne 0) { throw 'RTL standalone CLI self-test failed' }
 Get-ChildItem $build -Filter *.exe | Select-Object Name, Length
