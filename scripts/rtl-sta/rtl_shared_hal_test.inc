@@ -8,7 +8,7 @@ struct Registers {
   uint8_t channel = 36;
   bool refuse_mute = false, refuse_restore = false;
   bool parked_b = false, park_only_on_visit = false, dbcc = false, busy_lock = false, port_enabled = true;
-  bool si_busy = false, si_no_echo = false, si_not_done = false, si_bus_error = false;
+  bool si_busy = false, si_no_echo = false, si_not_done = false, si_bus_error = false, si_write_error = false;
   uint32_t command = 0, digital_b = 0;
   uint8_t fail_digital_channel = 0;
   unsigned writes = 0;
@@ -26,9 +26,11 @@ struct Registers {
                           path == 1 && parked ? 0x01c00u : 0x11d00u | channel;
     return (1u << 26) | data;
   }
-  void rtw_write32_wide(uint32_t address, uint32_t value) {
+  bool rtw_write32_wide(uint32_t address, uint32_t value) {
     check(address == 0x10378, "only the SI read request is posted in the probe verifier");
+    if (si_write_error) return false;
     if (!si_no_echo) command = value;
+    return true;
   }
   uint32_t rtw_read32(uint16_t address) {
     if (address == reg::R_AX_PORT_CFG_P0)
@@ -154,7 +156,7 @@ void run() {
   check(!probe(bad_return) && unsafe && bad_return._device.channel == 36 && !(bad_return._device.cmac & (1u << 29)),
         "an unconfirmed digital B alone keeps TX gated even after the shared synthesizer locks at home");
   for (auto fault : {&Registers::si_busy, &Registers::si_no_echo, &Registers::si_not_done,
-                     &Registers::si_bus_error, &Registers::busy_lock}) {
+                     &Registers::si_bus_error, &Registers::si_write_error, &Registers::busy_lock}) {
     HalKestrel unreadable;
     unreadable._device.*fault = true;
     check(!probe(unreadable) && unreadable.tunes.empty() && unreadable._device.writes == 0,

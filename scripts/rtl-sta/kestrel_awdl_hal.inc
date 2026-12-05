@@ -32,7 +32,7 @@ uint32_t probe_read_dav(Device &device, uint8_t path, uint8_t address) {
   const uint32_t request = (original & ~0x7ffu) | command;
   bool posted = false;
   for (unsigned i = 0; i < 500; ++i) {
-    device.rtw_write32_wide(command_reg, request);
+    if (!device.rtw_write32_wide(command_reg, request)) return invalid;
     delay_us(2);
     const uint32_t echo = device.rtw_read32_wide(command_reg);
     if (echo == invalid) return invalid;
