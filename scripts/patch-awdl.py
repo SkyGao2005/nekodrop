@@ -1270,7 +1270,7 @@ patch_once(
 )
 patch_once(
     main_c,
-    'fixed AWDL address',
+    'getopt(argc, argv, "a:c:nrs:lj:HM:v")',
     '\twhile ((option = getopt(argc, argv, "c:nrs:lj:HM:v")) != -1) {\n',
     '\twhile ((option = getopt(argc, argv, "a:c:nrs:lj:HM:v")) != -1) {\n',
     'main.c getopt -a',
@@ -1296,3 +1296,119 @@ patch_once(
     '\t\t\t\t"[-s 1|2] [-l] [-j us] [-v] "\n',
     'main.c usage -a',
 )
+
+# RTL diagnostics. The radio client, OWL callback and Wintun write sites
+# count different units (MPDUs, Ethernet subframes and IPv6 packets).
+diag_files = pathlib.Path(__file__).with_name('awdld-rx')
+for name in ('rtl_rx_diag.h', 'rtl_rx_diag.c'):
+    source = (diag_files / name).read_bytes()
+    target = root / 'awdl' / 'win' / name
+    if not target.exists() or target.read_bytes() != source:
+        target.write_bytes(source)
+
+patch_once(
+    root / 'awdl' / 'CMakeLists.txt',
+    'win/rtl_rx_diag.c',
+    '    win/main.c win/ev_win.c', '    win/rtl_rx_diag.c win/main.c win/ev_win.c',
+    'compile RTL receive diagnostics',
+)
+for path, include in ((radio_client_c, 'radio_client.h'), (owl_core_c, 'core.h'),
+                      (io_win_c, 'win_internal.h'), (main_c, 'win_internal.h')):
+    patch_once(path, '#include "rtl_rx_diag.h"', f'#include "{include}"\n',
+               f'#include "{include}"\n#include "rtl_rx_diag.h"\n', 'include RTL receive diagnostics')
+
+patch_once(
+    main_c, 'rtl_rx_diag_init();',
+    '\twinawdl_join_segments(DEFAULT_JOIN_WAIT_US);\n',
+    '\trtl_rx_diag_init();\n\twinawdl_join_segments(DEFAULT_JOIN_WAIT_US);\n',
+    'read RTL diagnostic switch before starting radio client',
+)
+patch_once(
+    main_c, 'rtl_rx_diag_log(0);',
+    '\tconst struct awdl_stats *stats = &state->awdl_state.stats;\n',
+    '\trtl_rx_diag_log(0);\n\tconst struct awdl_stats *stats = &state->awdl_state.stats;\n',
+    'sample RTL counters from the existing status timer',
+)
+patch_once(
+    main_c, 'rtl_rx_diag_log(1);',
+    '\tev_run(loop, 0);\n',
+    '\tev_run(loop, 0);\n\trtl_rx_diag_log(1);\n',
+    'final RTL receive snapshot after event loop exits',
+)
+patch_once(
+    radio_client_c, '&rtl_rx.pipe_oversize_data',
+    'static void queue_frame(struct radio_client *client, const uint8_t *frame, uint32_t length) {\n',
+    'static void queue_frame(struct radio_client *client, const uint8_t *frame, uint32_t length) {\n'
+    '\tif (rtl_rx.enabled && rtl_rx_is_data(frame, length)) {\n'
+    '\t\tatomic_fetch_add_explicit(&rtl_rx.pipe_data, 1, memory_order_relaxed);\n'
+    '\t\tif (length > RADIO_CLIENT_MAX_FRAME)\n'
+    '\t\t\tatomic_fetch_add_explicit(&rtl_rx.pipe_oversize_data, 1, memory_order_relaxed);\n'
+    '\t}\n',
+    'count complete pipe Data messages before the queue limit',
+)
+patch_once(
+    radio_client_c, '&rtl_rx.pipe_evicted_data',
+    '\t\t/* The loop fell behind: the oldest frame is the least useful one. */\n',
+    '\t\t/* The loop fell behind: the oldest frame is the least useful one. */\n'
+    '\t\tif (rtl_rx.enabled) {\n'
+    '\t\t\tconst struct slot *oldest = &client->slots[client->head];\n'
+    '\t\t\tif (rtl_rx_is_data(oldest->frame, oldest->length))\n'
+    '\t\t\t\tatomic_fetch_add_explicit(&rtl_rx.pipe_evicted_data, 1, memory_order_relaxed);\n'
+    '\t\t}\n',
+    'count Data MPDUs evicted from the pipe receive queue',
+)
+patch_once(
+    owl_core_c, 'rtl_rx.owl_nomem_data',
+    '\tconst struct buf *frame = buf_new_const(buf, hdr->caplen);\n'
+    '\tif (!frame)\n\t\treturn;\n',
+    '\tconst int diag_data = rtl_rx.enabled && rtl_rx_is_data(buf, hdr->caplen);\n'
+    '\tconst struct buf *frame = buf_new_const(buf, hdr->caplen);\n'
+    '\tif (!frame) {\n\t\tif (diag_data) rtl_rx.owl_nomem_data++;\n\t\treturn;\n\t}\n',
+    'classify Data MPDUs at OWL entry',
+)
+patch_once(
+    owl_core_c, 'rtl_rx.owl_ok_data',
+    '\tint result = awdl_rx(frame, &data, &state->awdl_state);\n',
+    '\tint result = awdl_rx(frame, &data, &state->awdl_state);\n'
+    '\tif (diag_data) {\n'
+    '\t\tif (result == RX_OK) {\n'
+    '\t\t\trtl_rx.owl_ok_data++;\n'
+    '\t\t\trtl_rx.owl_ethernet += (unsigned long long)(data.next - packets);\n'
+    '\t\t} else if (result > RX_OK) {\n'
+    '\t\t\trtl_rx.owl_ignore_data++;\n'
+    '\t\t} else {\n'
+    '\t\t\trtl_rx.owl_error_data++;\n'
+    '\t\t}\n'
+    '\t}\n',
+    'count OWL Data results and released Ethernet subframes',
+)
+patch_once(
+    io_win_c, 'rtl_rx.host_no_if',
+    '\tif (!host || !packet)\n\t\treturn 0;\n',
+    '\tif (!host || !packet) {\n'
+    '\t\tif (rtl_rx.enabled) {\n'
+    '\t\t\tif (!host) rtl_rx.host_no_if++;\n'
+    '\t\t\telse rtl_rx.host_invalid_ip6++;\n'
+    '\t\t}\n\t\treturn 0;\n\t}\n',
+    'count Ethernet frames discarded before Wintun',
+)
+patch_once(
+    io_win_c, 'static int write_host_data(',
+    'static void deliver_joined(void) {\n',
+    '/* Count OWL data only, after any TCP coalescing. Service-bridge announcements\n'
+    ' * synthesized from action frames still call host_if_write directly. */\n'
+    'static int write_host_data(const uint8_t *ip6, int length) {\n'
+    '\tint result = host_if_write(host, ip6, length);\n'
+    '\tif (rtl_rx.enabled) {\n'
+    '\t\tif (result < 0) rtl_rx.wintun_fail++;\n'
+    '\t\telse rtl_rx.wintun_ok++;\n'
+    '\t}\n\treturn result;\n}\n\n'
+    'static void deliver_joined(void) {\n',
+    'observe actual Wintun submission results',
+)
+for old_line, new_line in (
+        ('\t\thost_if_write(host, packet, length);', '\t\twrite_host_data(packet, length);'),
+        ('\t\t\t\treturn host_if_write(host, packet, packet_len)',
+         '\t\t\t\treturn write_host_data(packet, packet_len)'),
+        ('\n\treturn host_if_write(host, packet, packet_len)', '\n\treturn write_host_data(packet, packet_len)')):
+    patch_once(io_win_c, new_line, old_line, new_line, 'count Wintun Data writes')

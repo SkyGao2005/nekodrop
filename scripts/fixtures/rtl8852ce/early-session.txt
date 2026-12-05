@@ -1,0 +1,9 @@
+2026-12-05 01:32:54 taking the card from <OEM-INF>
+2026-12-05 01:33:00 radio: devourer [I] radio: ready on channel 44, waiting for a client
+2026-12-05 01:33:01 awdld: 01:33:00 INFO : AWDL address <LOCAL> on channel 44
+2026-12-05 01:33:03 radio: devourer [W] radio: event: peer-channel 44
+2026-12-05 01:33:05 awdld: 01:33:04 INFO : peers 1 | rx action 2, data 0 | tx action 96, data 23 | unicast rx 0 | sync tree <REDACTED>
+2026-12-05 01:33:59 awdld: 01:33:58 INFO : peers 1 | rx action 52, data 0 | tx action 1399, data 198 | unicast rx 0 | sync tree <REDACTED>
+2026-12-05 01:33:59 stopping: mode changed
+2026-12-05 01:33:59 radio: devourer [W] radio: received 8 group-addressed data frames (mDNS and the like)
+2026-12-05 01:33:59 timing: radio stopped in 25 ms (clean=True)

@@ -60,10 +60,10 @@ $build = Join-Path $repo 'build\rtlradio'
   -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
 if ($LASTEXITCODE -ne 0) { throw "cmake configure failed ($LASTEXITCODE)" }
 
-& $tools.CMake --build $build --target winawdl_radio block_ack_test reorder_buffer_test outgoing_session_test dma_address_test
+& $tools.CMake --build $build --target winawdl_radio block_ack_test reorder_buffer_test outgoing_session_test dma_address_test rtl_rx_test
 if ($LASTEXITCODE -ne 0) { throw "build failed ($LASTEXITCODE)" }
 
-foreach ($test in 'block_ack_test.exe', 'reorder_buffer_test.exe', 'outgoing_session_test.exe', 'dma_address_test.exe') {
+foreach ($test in 'block_ack_test.exe', 'reorder_buffer_test.exe', 'outgoing_session_test.exe', 'dma_address_test.exe', 'rtl_rx_test.exe') {
   & (Join-Path $build $test)
   if ($LASTEXITCODE -ne 0) { throw "$test failed ($LASTEXITCODE)" }
 }

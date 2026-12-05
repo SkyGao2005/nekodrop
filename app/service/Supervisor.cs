@@ -2972,7 +2972,17 @@ public sealed class Supervisor : IDisposable
             WorkingDirectory = Path.GetDirectoryName(exe)!,
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
+        bool rtlDiagnostics = _profile.Backend == RadioBackendKind.Devourer;
+        if (rtlDiagnostics) psi.Environment["NEKODROP_RTL_RX_DIAG"] = "1";
         var p = Process.Start(psi) ?? throw new InvalidOperationException("cannot start " + exe);
+        if (rtlDiagnostics)
+        {
+            var name = Path.GetFileNameWithoutExtension(exe);
+            int pid = p.Id;
+            Say($"process: {name} started pid={pid}");
+            p.Exited += (_, _) => Say($"process: {name} exited pid={pid}");
+            p.EnableRaisingEvents = true;
+        }
         p.ErrorDataReceived += (_, e) => { if (e.Data is not null) onLine(e.Data); };
         p.OutputDataReceived += (_, e) => { if (e.Data is not null) onLine(e.Data); };
         p.BeginErrorReadLine();

@@ -222,15 +222,104 @@ else:
     radio.write_text(text, encoding='utf-8')
     print('winawdl_radio.cpp: counts group-addressed data frames (#205)')
 
-if MARKER in text:
-    print('winawdl_radio.cpp: already patched')
-    sys.exit(0)
-for what, old in (('forward_received', FWD), ('the receive check', RX_OLD), ('the pipe loop', LOOP_OLD)):
-    if text.count(old) != 1:
-        sys.exit(f'winawdl_radio.cpp: {what} moved; update patch-radio-rtl.py')
-text = text.replace(FWD, HELPER + FWD).replace(RX_OLD, RX_NEW).replace(LOOP_OLD, LOOP_NEW)
+if MARKER not in text:
+    for what, old in (('forward_received', FWD), ('the receive check', RX_OLD), ('the pipe loop', LOOP_OLD)):
+        if text.count(old) != 1:
+            sys.exit(f'winawdl_radio.cpp: {what} moved; update patch-radio-rtl.py')
+    text = text.replace(FWD, HELPER + FWD).replace(RX_OLD, RX_NEW).replace(LOOP_OLD, LOOP_NEW)
+    print("winawdl_radio.cpp: the radio reports the phone's 5 GHz AWDL channel")
+
+# Source snippets are applied once per anchor, including already patched trees.
+# Fail on partial or ambiguous matches instead of shipping misleading counters.
+assets = pathlib.Path(__file__).resolve().parent / 'rtl-rx'
+
+
+def edit(source, name, old, new):
+    if source.count(new) == 1 and old not in source.replace(new, '', 1):
+        return source
+    if source.count(old) != 1 or new in source:
+        sys.exit(f'{name}: unexpected source for RTL RX diagnostics')
+    return source.replace(old, new)
+
+
+text = edit(text, 'includes', '#include <atomic>',
+            '#include <atomic>\n#include <condition_variable>\n#include "rtl_rx_stats.h"')
+text = edit(text, 'reorder constructor', 'class SessionReorder {\npublic:',
+            'class SessionReorder {\npublic:\n  explicit SessionReorder(RtlRxStats &rx) : _rx(rx) {}')
+text = edit(text, 'reorder state', '  ReorderBuffer _buffer;',
+            '  RtlRxStats &_rx;\n  ReorderBuffer _buffer;')
+text = edit(text, 'reorder input', '    _recent++;',
+            '    _recent++;\n    _rx.reorder_in.fetch_add(1, std::memory_order_relaxed);')
+text = edit(text, 'reorder output', '    for (const auto &message : _out) pipe.send(RADIO_LINK_RX, message);',
+            """    for (const auto &message : _out) {
+      _rx.reorder_out.fetch_add(1, std::memory_order_relaxed);
+      _rx.pipe_result(pipe.send(RADIO_LINK_RX, message));
+    }""")
+text = edit(text, 'session', '  SessionReorder reorder;', '  RtlRxStats rx;\n  SessionReorder reorder{rx};')
+text = edit(text, 'receive entry', '  if (!pipe.connected()) return;',
+            """  if (!pipe.connected()) return;
+  const bool count_data = session.rx.active.load(std::memory_order_relaxed) &&
+                          !frame.empty() && (frame[0] & kFrameTypeMask) == kFrameTypeData;
+  if (count_data) {
+    session.rx.data.fetch_add(1, std::memory_order_relaxed);
+    if (packet.RxAtrib.crc_err) session.rx.crc.fetch_add(1, std::memory_order_relaxed);
+    else if (frame.size() < kMacHeaderBytes) session.rx.short_header.fetch_add(1, std::memory_order_relaxed);
+  }""")
+text = edit(text, 'BSSID filter', """  if (session.bssid_filter.is_set() &&
+      !session.bssid_filter.equals(frame.data() + kBssidOffset))
+    return;""", """  const bool filtered = session.bssid_filter.is_set();
+  if (filtered && !session.bssid_filter.equals(frame.data() + kBssidOffset)) {
+    if (count_data) session.rx.bssid_drop.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  if (count_data) {
+    (filtered ? session.rx.bssid_match : session.rx.bssid_unset).fetch_add(1, std::memory_order_relaxed);
+    const bool group = (frame[kReceiverOffset] & kGroupAddressBit) != 0;
+    const bool own = session.own.is_set() && session.own.equals(frame.data() + kReceiverOffset);
+    (group ? session.rx.group : own ? session.rx.own : session.rx.other).fetch_add(1, std::memory_order_relaxed);
+  }""")
+text = edit(text, 'direct output', """  if (message.size() > RADIO_LINK_MAX_PAYLOAD) return;
+  if (!session.reorder.take(frame, message, pipe))
+    pipe.send(RADIO_LINK_RX, message);""", """  if (message.size() > RADIO_LINK_MAX_PAYLOAD) {
+    if (count_data) session.rx.oversize.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  if (!session.reorder.take(frame, message, pipe)) {
+    const bool sent = pipe.send(RADIO_LINK_RX, message);
+    if (count_data) session.rx.pipe_result(sent);
+  }""")
+text = edit(text, 'serve client', '  uint64_t messages = 0, sent = 0,',
+            '  std::jthread rx_reporter;\n  uint64_t messages = 0, sent = 0,')
+text = edit(text, 'start RX monitoring', '    messages++;', """    messages++;
+    if (messages == 1) {
+      // The service opens a zero-message probe before awdld connects.
+      session.rx.report(logger, GetCurrentProcessId(), channel, "start");
+      session.rx.active.store(true, std::memory_order_relaxed);
+      rx_reporter = std::jthread([&](std::stop_token stop) {
+        std::mutex mutex;
+        std::condition_variable_any wake;
+        std::unique_lock lock(mutex);
+        while (!stop.stop_requested()) {
+          wake.wait_for(lock, stop, std::chrono::seconds(10), [] { return false; });
+          if (!stop.stop_requested())
+            session.rx.report(logger, GetCurrentProcessId(), channel, "sample");
+        }
+      });
+    }""")
+text = edit(text, 'final RX counters', '  receiver.join();',
+            """  receiver.join();
+  if (session.rx.active.load(std::memory_order_relaxed))
+    session.rx.report(logger, GetCurrentProcessId(), channel, "end");""")
 radio.write_text(text, encoding='utf-8')
-print('winawdl_radio.cpp: the radio reports the phone\'s 5 GHz AWDL channel')
+(radio.parent / 'rtl_rx_stats.h').write_bytes((assets / 'rtl_rx_stats.h').read_bytes())
+
+# Compile the exact patched forwarding and reorder functions in the offline test,
+# with an in-memory pipe and RX packet. Device bring-up and Win32 I/O stay out.
+begin, end = 'using Mac = std::array', '/* Whether a frame to transmit,'
+if text.count(begin) != 1 or text.count(end) != 1 or text.index(begin) >= text.index(end):
+    sys.exit('winawdl_radio.cpp: cannot extract the RTL receive path for its offline test')
+(radio.parent / 'tests' / 'rtl_rx_path.inc').write_text(text[text.index(begin):text.index(end)], encoding='utf-8')
+(radio.parent / 'tests' / 'rtl_rx_test.cpp').write_bytes((assets / 'rtl_rx_test.cpp').read_bytes())
 
 # Enable RTL8852BE (DEVOURER_KESTREL_8852B=ON) in winawdl/radio/CMakeLists.txt.
 cmake = pathlib.Path(sys.argv[1]) / 'radio' / 'CMakeLists.txt'
@@ -251,3 +340,15 @@ else:
         sys.exit('radio/CMakeLists.txt: KESTREL options moved; update patch-radio-rtl.py')
     cmake.write_text(ctext.replace(CMAKE_OLD, CMAKE_NEW), encoding='utf-8')
     print('radio/CMakeLists.txt: enabled DEVOURER_KESTREL_8852B for RTL8852BE')
+
+ctext = cmake.read_text(encoding='utf-8')
+original = 'add_executable(block_ack_test tests/block_ack_test.cpp block_ack.h)'
+ctext = edit(ctext, 'offline RX test', original, original + """
+add_executable(rtl_rx_test tests/rtl_rx_test.cpp)
+target_compile_features(rtl_rx_test PRIVATE cxx_std_20)
+target_include_directories(rtl_rx_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${WINAWDL_ROOT}/upstream/devourer/src")
+if(MSVC)
+    target_compile_definitions(rtl_rx_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+endif()""")
+cmake.write_text(ctext, encoding='utf-8')

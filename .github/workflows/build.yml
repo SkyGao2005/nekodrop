@@ -54,6 +54,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
+      - name: RTL receive log regression tests
+        run: python -B scripts/test_analyze_rtl_rx.py
       - name: Rust (Apple ID sign-in)
         shell: pwsh
         run: |
