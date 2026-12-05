@@ -22,7 +22,7 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 using State = WifiStation::State;
-enum class Mode { Station, Concurrent, ChannelProbe };
+enum class Mode { Station, Managed, Concurrent, ChannelProbe };
 enum class Command { Wait, Quit, Probe, Invalid };
 
 void report(const char *text) {
@@ -233,7 +233,7 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
 
   State previous = State::Idle;
   state_changed(station, previous);
-  auto started_at = Clock::now(), sampled_at = started_at;
+  auto started_at = Clock::now(), sampled_at = started_at, last_link = started_at;
   int result = 0;
   unsigned probes = 0;
   bool listening = false;
@@ -266,7 +266,12 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
     }
     auto now = Clock::now();
     if (rx.done.load()) { result = fail("error=radio-rx-stopped"); break; }
-    if (now - started_at >= std::chrono::minutes(mode == Mode::Station ? 3 : 10)) {
+    if (mode == Mode::Managed && station.state() == State::Running) last_link = now;
+    // A user-owned connection stays up until disconnect/EOF. A station that
+    // cannot join or recover still returns the card through the normal cleanup.
+    bool timed_out = mode == Mode::Managed ? now - last_link >= std::chrono::seconds(90)
+        : now - started_at >= std::chrono::minutes(mode == Mode::Station ? 3 : 10);
+    if (timed_out) {
       result = fail("error=session-timeout");
       break;
     }
@@ -303,7 +308,7 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
           awdl_ended = true;
         }
       }
-      if (now - sampled_at >= std::chrono::seconds(2)) {
+      if (now - sampled_at >= std::chrono::seconds(mode == Mode::Managed ? 30 : 2)) {
         report_data(station);
         if (awdl) awdl->report_counts();
         sampled_at = now;
@@ -335,7 +340,9 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
 int run_rtl_sta(const char *option, const char *channel_arg) {
   Mode mode = Mode::Station;
   unsigned channel = 0;
-  if (std::string_view(option) != "--sta-only") {
+  if (std::string_view(option) == "--sta-managed") {
+    mode = Mode::Managed;
+  } else if (std::string_view(option) != "--sta-only") {
     mode = std::string_view(option) == "--sta-awdl" ? Mode::Concurrent : Mode::ChannelProbe;
     if (!channel_arg) return 2;
     const char *end = channel_arg + std::strlen(channel_arg);

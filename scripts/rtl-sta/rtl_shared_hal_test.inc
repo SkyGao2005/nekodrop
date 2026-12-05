@@ -11,9 +11,13 @@ struct Registers {
   bool si_busy = false, si_no_echo = false, si_not_done = false, si_bus_error = false, si_write_error = false;
   uint32_t command = 0, digital_b = 0;
   uint8_t fail_digital_channel = 0;
+  uint8_t bb_channel = 36, fail_bb_channel = 0, bb_request = 0;
+  bool both_mirrors_stale = false;
   unsigned writes = 0;
   uint32_t rtw_read32_wide(uint32_t address) {
     if (address == 0x14970) return dbcc ? 1u : 0u;
+    if (address == 0x14e30) return bb_channel == 36 ? 5180u : 5745u;
+    if (address == 0x14974) return bb_channel == 36 ? 51u : 46u;
     if (address == 0x10378) return command;
     check(address == 0x1174c, "only the documented C852 SI and DBCC registers are read");
     if (si_bus_error) return 0xffffffff;
@@ -44,7 +48,7 @@ struct Registers {
     if (address == 0xc440) { port1 = value; return; }
     check(address == reg::R_AX_CMAC_FUNC_EN, "no other CMAC writes");
     const bool tx = (value & (1u << 29)) != 0;
-    check(!tx || channel == 36, "TX never enabled away from the AP");
+    check(!tx || (channel == 36 && bb_channel == 36), "TX never enabled away from the AP");
     if ((tx && refuse_restore) || (!tx && refuse_mute)) return;
     cmac = value;
   }
@@ -69,26 +73,39 @@ struct Firmware {
   }
 };
 void delay_us(uint32_t) {}
+void kestrel_halbb_ctrl_bw_ch(Registers *dev, uint8_t primary, uint8_t center, uint8_t width, uint8_t band) {
+  check(!(dev->cmac & (1u << 29)) && primary == center && width == CHANNEL_WIDTH_20 && band == 1,
+        "retune the 5 GHz baseband at 20 MHz with CMAC TX muted");
+  dev->bb_request = primary;
+  if (primary != dev->fail_bb_channel) dev->bb_channel = center;
+}
 uint32_t kestrel_halrf_read_rf(Registers *rf, uint8_t path, uint32_t address) {
   check(path <= 1 && address == 0x10018, "verify both digital channel mirrors");
-  if (path == 1 && rf->fail_digital_channel == rf->channel) return rf->digital_b;
+  if ((rf->both_mirrors_stale || path == 1) && rf->fail_digital_channel == rf->channel) return rf->digital_b;
   return 0x11d00u | rf->channel;
 }
 struct HalKestrel {
   Registers _device;
   Firmware _fw;
   Registers *_halrf_ctx = &_device;
+  Registers *_halbb_ctx = &_device;
   ChipVariant _variant = ChipVariant::C8852C;
   bool _pcie = true, _awdl_port_owned = false, corrupt_return_mirror = false;
   uint32_t _awdl_port_saved = 0;
+  int16_t _txpwr_dbm_q2 = 40, _txpwr_offset_qdb = -2;
   uint8_t _cur_primary = 36, _cur_center = 36, _cur_band_type = 1, _cur_width_mhz = 20, fail_tune = 0;
   std::vector<uint8_t> tunes;
   bool port_has_net_type(uint8_t type) { return type == reg::MAC_AX_NET_TYPE_INFRA; }
   bool register_sta_role(uint8_t id, uint8_t band, uint8_t port) {
     return _fw.role = (id == 1 && !band && port == 1);
   }
-  void fast_retune(uint8_t channel) {
-    check(!(_device.cmac & (1u << 29)), "retune with hardware TX muted");
+  void set_txpwr_dbm(int16_t value) {
+    check(!(_device.cmac & (1u << 29)) && value == 38, "preserve session power with CMAC TX muted");
+  }
+  void vnd_rf_tune(uint8_t band, uint8_t channel, ChannelWidth_t width, bool diag) {
+    check(!(_device.cmac & (1u << 29)) && _device.bb_request == channel && band == 1 &&
+          width == CHANNEL_WIDTH_20 && !diag, "C852 baseband configuration precedes the final RF tune on each leg");
+    _device.bb_request = 0;
     tunes.push_back(channel);
     if (channel != fail_tune) _device.channel = channel;
     if (channel == 36 && corrupt_return_mirror) {
@@ -150,6 +167,15 @@ void run() {
   wrong_digital._device.fail_digital_channel = 149;
   wrong_digital._device.digital_b = 0x11d24;
   check(!probe(wrong_digital) && !unsafe && dwell == 0, "stale digital B prevents dwell and permits verified return");
+  wrong_digital._device.both_mirrors_stale = true;
+  check(!probe(wrong_digital) && !unsafe && dwell == 0 && wrong_digital._device.channel == 36,
+        "coex02 trace: A tunes, B parked, both digital paths stale, zero dwell, verified return");
+  HalKestrel wrong_bb;
+  wrong_bb._device.fail_bb_channel = 149;
+  check(!probe(wrong_bb) && !unsafe && dwell == 0, "baseband still at AP frequency prevents a false target confirmation");
+  wrong_bb._device.fail_bb_channel = 36;
+  check(!probe(wrong_bb) && unsafe && wrong_bb._device.channel == 36 && wrong_bb._device.bb_channel == 149 &&
+        !(wrong_bb._device.cmac & (1u << 29)), "unconfirmed baseband return alone keeps TX muted");
   HalKestrel bad_return;
   bad_return._device.parked_b = true;
   bad_return.corrupt_return_mirror = true;

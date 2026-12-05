@@ -138,6 +138,13 @@ public sealed partial class Supervisor : IDisposable
                 ["rtlCoexTestProtocol"] = 1,
                 ["rtlCoexTestRevision"] = 2,
                 ["rtlCoexTest"] = _coexTest != null,
+                ["rtlWifiAvailable"] = _rtlWifiAvailable,
+                ["rtlWifiState"] = _rtlWifiState,
+                ["rtlWifiSsid"] = _rtlWifiSsid,
+                ["rtlWifiError"] = _rtlWifiError,
+                ["rtlWifiRestored"] = _rtlWifiRestored,
+                ["rtlWifiTapId"] = _rtlWifiTapId?.ToString(),
+                ["rtlWifiNetworks"] = RtlNetworksJson(),
                 ["radio"] = (_coexTest?.DisplayState ?? State).ToString().ToLowerInvariant(),
                 ["mode"] = _cfg.Mode.ToString().ToLowerInvariant(),
                 ["modeChanging"] = _queuedStart == _wifiEpoch || _stoppingEpoch == _wifiEpoch || _stationModeEpoch == _wifiEpoch,
@@ -247,6 +254,7 @@ public sealed partial class Supervisor : IDisposable
         {
             Card.Manual = (_cfg.ManualCard, _cfg.ManualModel);
             var card = Card.Find();
+            _rtlWifiAvailable = IsActualC852(card);
             if (card is null) Say("card: no supported Wi-Fi card present" +
                                   (_cfg.ManualCard != "" ? $" (chosen in settings: {_cfg.ManualCard} as {_cfg.ManualModel}, not found)" : ""));
             else
@@ -733,6 +741,7 @@ public sealed partial class Supervisor : IDisposable
         else if (CardCatalog.ManualProfile(hardwareId, model) is null) return "this model does not fit this card";
         lock (_lock)
         {
+            if (_rtlWifiCancel != null || _rtlPendingReturn != null) return "busy";
             _cfg.ManualCard = hardwareId;
             _cfg.ManualModel = model;
             _vendorDriverReturned = false;
@@ -740,7 +749,9 @@ public sealed partial class Supervisor : IDisposable
             Card.Manual = (hardwareId, model);
         }
         Say(hardwareId == "" ? "card: automatic detection" : $"card: {hardwareId} chosen in settings as {model}");
-        if (Card.Find() is { } c) { _profile = c.Profile; _caps = c.Profile.Capabilities; _cardLabel = $"{c.Profile.VendorName} {c.Profile.FamilyName}"; }
+        var selected = Card.Find();
+        _rtlWifiAvailable = IsActualC852(selected);
+        if (selected is { } c) { _profile = c.Profile; _caps = c.Profile.Capabilities; _cardLabel = $"{c.Profile.VendorName} {c.Profile.FamilyName}"; }
         else _cardLabel = "";
         if (_wanted) _ = Task.Run(() => Relaunch(_channel == 0 ? _cfg.StartChannel : _channel));
         Publish();
@@ -809,7 +820,8 @@ public sealed partial class Supervisor : IDisposable
         int epoch;
         lock (_lock)
         {
-            if (_stationTest || _cts.IsCancellationRequested || _cfg.PausedAfterQuit || (wake && _cfg.Mode == NetMode.Off)) return;
+            if (_stationTest || _rtlWifiCancel != null || _rtlPendingReturn != null || _cts.IsCancellationRequested ||
+                _cfg.PausedAfterQuit || (wake && _cfg.Mode == NetMode.Off)) return;
             if (_quitHandBackEpoch == _wifiEpoch)
             {
                 // A quick reopen can request Wi-Fi before the native driver has finished starting.
@@ -848,13 +860,27 @@ public sealed partial class Supervisor : IDisposable
 
     void Stop(string why, bool giveBack, bool background)
     {
+        Task? stationHandBack;
+        lock (_lock)
+        {
+            stationHandBack = _rtlWifiDone?.Task;
+            _rtlWifiCancel?.Cancel();
+        }
+        if (stationHandBack != null)
+        {
+            if (background) return;
+            // The managed station already owns the whole hand-back, including
+            // TAP release. Wait outside _lock without invalidating its epoch.
+            stationHandBack.GetAwaiter().GetResult();
+            lock (_lock) if (_rtlPendingReturn == null) return;
+        }
         int epoch;
         lock (_lock)
         {
             if (background)
             {
                 if (_cts.IsCancellationRequested) return;
-                if (_coexTest is null && CanSkipModeStop(_wanted, _stoppingEpoch == _wifiEpoch, _vendorDriverReturned, State,
+                if (_coexTest is null && _rtlPendingReturn == null && CanSkipModeStop(_wanted, _stoppingEpoch == _wifiEpoch, _vendorDriverReturned, State,
                                                          _radio is null && _awdld is null)) return;
             }
             _wanted = false;
@@ -911,7 +937,9 @@ public sealed partial class Supervisor : IDisposable
             bool cleanRadio = KillDaemons();
             bool restored = true;
             Say($"timing: radio stopped in {sw.ElapsedMilliseconds} ms (clean={cleanRadio})");
-            if (giveBack && epoch == Volatile.Read(ref _wifiEpoch))
+            if (giveBack && _rtlPendingReturn is { } pending && epoch == Volatile.Read(ref _wifiEpoch))
+                restored = RestoreManagedWifi(pending.Card, pending.PriorSsid);
+            else if (giveBack && epoch == Volatile.Read(ref _wifiEpoch))
             {
                 // The disconnected TAP used to keep its router-assigned IPv4
                 // address and the only default route. Windows then joined Wi-Fi

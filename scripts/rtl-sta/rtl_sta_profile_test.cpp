@@ -6,6 +6,20 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <windows.h>
+#include <wlanapi.h>
+#include <cstddef>
+// Wlan.ReadRtlBss consumes the x64 SDK layout from managed code.
+static_assert(offsetof(WLAN_BSS_LIST, wlanBssEntries) == 8);
+static_assert(sizeof(WLAN_BSS_ENTRY) == 360);
+static_assert(offsetof(WLAN_BSS_ENTRY, dot11Bssid) == 40 && offsetof(WLAN_BSS_ENTRY, dot11BssType) == 48);
+static_assert(offsetof(WLAN_BSS_ENTRY, lRssi) == 56 && offsetof(WLAN_BSS_ENTRY, bInRegDomain) == 64);
+static_assert(offsetof(WLAN_BSS_ENTRY, usCapabilityInformation) == 88 && offsetof(WLAN_BSS_ENTRY, ulChCenterFrequency) == 92);
+static_assert(offsetof(WLAN_BSS_ENTRY, ulIeOffset) == 352 && offsetof(WLAN_BSS_ENTRY, ulIeSize) == 356);
+#endif
+
 static void test_channel_switch_announcements() {
   const uint8_t ap[]{2, 1, 2, 3, 4, 5}, own[]{2, 6, 7, 8, 9, 10};
   auto frame = [&](uint8_t subtype, std::initializer_list<uint8_t> body) {

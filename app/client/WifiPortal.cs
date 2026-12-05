@@ -7,6 +7,7 @@ namespace NekoDrop;
 internal static class WifiPortal
 {
     internal static string ConnectedSsid(JsonObject state) =>
+        RtlWifi.Available(state) ? (RtlWifi.State(state) == "connected" ? (string?)state["rtlWifiSsid"] ?? "" : "") :
         (string?)state["wifi"] == "connected" &&
         ((bool?)state["stationRetained"] == true ||
          (((string?)state["effectiveMode"] ?? (string?)state["mode"]) == "concurrent" && (string?)state["radio"] == "on"))

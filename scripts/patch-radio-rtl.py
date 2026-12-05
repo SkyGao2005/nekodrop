@@ -320,12 +320,14 @@ sta_dispatch = '''int run_rtl_sta(const char *option, const char *channel);
 int main(int argc, char **argv) {
   if (argc >= 2) {
     const std::string_view mode(argv[1]);
-    if (mode == "--sta-only") return argc == 2 ? run_rtl_sta(argv[1], nullptr) : 2;
+    if (mode == "--sta-only" || mode == "--sta-managed") return argc == 2 ? run_rtl_sta(argv[1], nullptr) : 2;
     if (mode == "--sta-awdl" || mode == "--sta-channel-probe")
       return argc == 3 ? run_rtl_sta(argv[1], argv[2]) : 2;
   }'''
-text = edit(text, 'C852 station mode dispatch', old_sta if old_sta in text else 'int main(int argc, char **argv) {',
-            sta_dispatch)
+previous_dispatch = sta_dispatch.replace(' || mode == "--sta-managed"', '')
+dispatch_anchor = next((version for version in (previous_dispatch, old_sta) if version in text),
+                       'int main(int argc, char **argv) {')
+text = edit(text, 'C852 station mode dispatch', dispatch_anchor, sta_dispatch)
 radio.write_text(text, encoding='utf-8')
 (radio.parent / 'rtl_rx_stats.h').write_bytes((assets / 'rtl_rx_stats.h').read_bytes())
 

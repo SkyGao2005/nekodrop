@@ -45,11 +45,58 @@
               BorderThickness="{DynamicResource SkinLine}" HorizontalAlignment="Center" Margin="0,0,0,12">
         <TextBlock Style="{StaticResource Icon}" Text="&#xE701;" FontSize="22" Foreground="{DynamicResource Text2}" HorizontalAlignment="Center"/>
       </Border>
-      <TextBlock Text="{local:T wifi.notConcurrent}" FontSize="15" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap"/>
-      <TextBlock Text="{local:T wifi.notConcurrentHint}" FontSize="12" Foreground="{DynamicResource Text2}" TextAlignment="Center"
+      <TextBlock x:Name="WindowsStatus" Text="{local:T wifi.notConcurrent}" FontSize="15" FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap"/>
+      <TextBlock x:Name="WindowsHint" Text="{local:T wifi.notConcurrentHint}" FontSize="12" Foreground="{DynamicResource Text2}" TextAlignment="Center"
                  TextWrapping="Wrap" Margin="0,6,0,16"/>
-      <Button Style="{DynamicResource WinPrimary}" Content="{local:T wifi.switchMode}" Click="SwitchMode_Click" HorizontalAlignment="Center" Padding="16,8"/>
+      <Button x:Name="LegacySwitchMode" Style="{DynamicResource WinPrimary}" Content="{local:T wifi.switchMode}" Click="SwitchMode_Click" HorizontalAlignment="Center" Padding="16,8"/>
+      <Button x:Name="RtlEntry" Style="{DynamicResource WinPrimary}" Content="{local:T wifi.rtl.entry}" Click="RtlOpen_Click"
+              HorizontalAlignment="Center" Padding="16,8" Visibility="Collapsed"/>
     </StackPanel>
+
+    <ScrollViewer x:Name="RtlPanel" Grid.Row="1" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+      <StackPanel Margin="18">
+        <TextBlock Text="{local:T wifi.rtl.title}" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap"/>
+        <TextBlock Text="{local:T wifi.rtl.hint}" Foreground="{DynamicResource Text2}" Margin="0,6,0,16" TextWrapping="Wrap"/>
+        <Border Style="{DynamicResource WinCard}" Padding="14">
+          <StackPanel>
+            <TextBlock x:Name="RtlStateLabel" FontWeight="SemiBold" FontSize="14" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            <TextBlock x:Name="RtlAddress" Margin="0,4,0,0" Foreground="{DynamicResource Text2}" TextWrapping="Wrap" Visibility="Collapsed"/>
+            <Button x:Name="RtlRelease" Content="{local:T wifi.rtl.release}" Style="{DynamicResource WinButton}" Click="RtlRelease_Click"
+                    HorizontalAlignment="Left" Margin="0,10,0,0" Visibility="Collapsed"/>
+          </StackPanel>
+        </Border>
+        <TextBlock x:Name="RtlError" Foreground="{DynamicResource Error}" TextWrapping="Wrap" Margin="0,10,0,0" Visibility="Collapsed"
+                   AutomationProperties.LiveSetting="Assertive"/>
+        <StackPanel x:Name="RtlPicker" Margin="0,18,0,0">
+          <DockPanel Margin="0,0,0,8">
+            <Button x:Name="RtlScan" DockPanel.Dock="Right" Style="{StaticResource Small}" Content="{local:T wifi.refresh}" Click="RtlScan_Click"/>
+            <TextBlock Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0" Text="{local:T wifi.nearby}"/>
+          </DockPanel>
+          <TextBlock x:Name="RtlEmpty" Foreground="{DynamicResource Text2}" TextWrapping="Wrap"/>
+          <ListBox x:Name="RtlNetworks" Background="{DynamicResource Card}" Foreground="{DynamicResource Text}"
+                   BorderBrush="{DynamicResource Border}" MaxHeight="180" SelectionChanged="RtlSelectionChanged"
+                   AutomationProperties.Name="{local:T wifi.nearby}" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+            <ListBox.ItemTemplate>
+              <DataTemplate>
+                <StackPanel Margin="5,3">
+                  <TextBlock Text="{Binding Label}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                  <TextBlock Text="{Binding Detail}" FontSize="12"/>
+                </StackPanel>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <StackPanel x:Name="RtlCredentials" Margin="0,12,0,0">
+            <TextBlock Text="{local:T wifi.password}" Style="{StaticResource Caption}"/>
+            <PasswordBox x:Name="RtlPassword" Style="{DynamicResource WinPasswordBox}" AutomationProperties.Name="{local:T wifi.password}"
+                         PasswordChanged="RtlPasswordChanged" MaxLength="64"/>
+            <TextBlock x:Name="RtlCurrentHint" Text="{local:T wifi.rtl.useCurrent}" FontSize="12" TextWrapping="Wrap"
+                       Foreground="{DynamicResource Text2}" Margin="0,5,0,0"/>
+            <Button x:Name="RtlJoin" Content="{local:T wifi.connect}" Style="{DynamicResource WinPrimary}" HorizontalAlignment="Left"
+                    Padding="16,8" Margin="0,12,0,0" Click="RtlJoin_Click"/>
+          </StackPanel>
+        </StackPanel>
+      </StackPanel>
+    </ScrollViewer>
 
     <ScrollViewer x:Name="Concurrent" Grid.Row="1" VerticalScrollBarVisibility="Auto">
       <StackPanel Margin="16">

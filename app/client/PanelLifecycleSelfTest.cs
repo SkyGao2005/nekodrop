@@ -65,6 +65,30 @@ static class PanelLifecycleSelfTest
         Pump();
         Check(PresentationSource.FromVisual(app.Window!) is not null, "the replacement has a source");
 
+        // Both real Wi-Fi buttons use App.ShowWifi. Exercise their normal click
+        // handlers with no service and feed the same snapshot the UI would see.
+        var click = System.Windows.Controls.Button.ClickEvent;
+        app.Window!.WifiButton.RaiseEvent(new RoutedEventArgs(click));
+        var wifi = app.Windows.OfType<WifiWindow>().Single();
+        var sample = new System.Text.Json.Nodes.JsonObject { ["rtlWifiAvailable"] = true, ["rtlWifiState"] = "idle", ["radio"] = "off" };
+        wifi.Render(sample);
+        Check(wifi.RtlEntry.IsVisible && !wifi.RtlPanel.IsVisible, "main window exposes the opt-in entry for a C852");
+        wifi.RtlEntry.RaiseEvent(new RoutedEventArgs(click));
+        Check(wifi.RtlPanel.IsVisible && wifi.RtlScan.IsEnabled, "C852 entry opens the network picker without taking the adapter");
+        wifi.Close();
+        var tray = new TrayMenu();
+        tray.WifiItem.RaiseEvent(new RoutedEventArgs(click));
+        wifi = app.Windows.OfType<WifiWindow>().Single();
+        sample["rtlWifiState"] = "connected";
+        sample["rtlWifiSsid"] = "test-network";
+        wifi.Render(sample);
+        Check(wifi.RtlPanel.IsVisible && wifi.RtlStateLabel.Text.Contains("test-network", StringComparison.Ordinal) &&
+              wifi.RtlRelease.IsVisible && !wifi.RtlPicker.IsVisible, "tray reopens confirmed RTL Wi-Fi with a release action");
+        sample["rtlWifiAvailable"] = false;
+        wifi.Render(sample);
+        Check(!wifi.RtlEntry.IsVisible && !wifi.RtlPanel.IsVisible, "unavailable hardware cannot open the C852 panel");
+        wifi.Close();
+
         app.Window!.Hide();
         Pump();
         app.ReleasePanelForTest();

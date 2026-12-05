@@ -122,7 +122,7 @@ public sealed class ServiceLink : IDisposable
         }
     }
 
-    bool TrySend(JsonObject command, TaskCompletionSource<bool>? written = null)
+    internal bool TrySend(JsonObject command, TaskCompletionSource<bool>? written = null)
     {
         lock (_sendGate)
         {

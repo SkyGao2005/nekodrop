@@ -19,6 +19,10 @@ invoke(["--sta-only"], b"ssid=partial\n\n", 1, ["rtl-sta: error=profile", "rtl-s
 # The valid header and quit are delivered together. The CLI acknowledges
 # shutdown before opening the PCI proxy, including on a CI host with no C852.
 invoke(["--sta-only"], profile + b"quit\r\n", 0, ["rtl-sta: stopped"])
+invoke(["--sta-managed"], profile + b"quit\r\n", 0, ["rtl-sta: stopped"])
+invoke(["--sta-managed", "149"], b"", 2, [])
+invoke(["--sta-managed"], b"ssid=partial\n\n", 1, ["rtl-sta: error=profile", "rtl-sta: state=failed"])
+invoke(["--sta-managed"], profile + b"probe\n", 1, ["rtl-sta: error=probe-command", "rtl-sta: state=failed"])
 invoke(["--sta-awdl", "44"], profile + b"quit\n", 0, ["rtl-sta: stopped"])
 invoke(["--sta-awdl", "149"], profile + b"quit\n", 1, ["rtl-sta: error=coex-channel", "rtl-sta: state=failed"])
 invoke(["--sta-awdl", "44x"], b"", 2, [])

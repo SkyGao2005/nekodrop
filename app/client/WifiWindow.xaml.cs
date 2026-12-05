@@ -28,6 +28,8 @@ public partial class WifiWindow : Window
     bool _readingAddress, _closed;
     readonly bool _watchConnectivity;
 
+    bool _initialScan;
+
     public WifiWindow()
     {
         InitializeComponent();
@@ -45,6 +47,7 @@ public partial class WifiWindow : Window
         Closed += (_, _) =>
         {
             _closed = true;
+            RtlPassword.Clear();
             A.Service.Connected -= OnServiceConnection;
             NetworkChange.NetworkAddressChanged -= OnAddressChanged;
             if (_watchConnectivity) Connectivity.NetworkStatusChanged -= OnNetworkStatusChanged;
@@ -52,14 +55,13 @@ public partial class WifiWindow : Window
             A.Service.Reply -= OnReply;
         };
         if (A.Service.CurrentState is { } state) Render(state);
-        if ((bool?)A.Service.CurrentState?["stationRetained"] != true) Scan();
     }
 
     void OnState(JsonObject o) => Dispatcher.BeginInvoke(() => Render(o));
 
     void OnServiceConnection(bool up)
     {
-        if (!up) Dispatcher.BeginInvoke(() => SetConnectedSsid(""));
+        if (!up) Dispatcher.BeginInvoke(() => { SetConnectedSsid(""); RtlServiceLost(); });
     }
 
     void OnAddressChanged(object? sender, EventArgs e) => Dispatcher.BeginInvoke(RefreshAddress);
@@ -108,11 +110,22 @@ public partial class WifiWindow : Window
         var (ip, gateway, limited) = _address;
         IpText.Text = ip == "" ? L.T("wifi.gettingAddress") : "IP: " + ip;
         GatewayText.Text = gateway == "" ? "" : L.T("wifi.gateway") + ": " + gateway;
+        RtlAddress.Text = IpText.Text + (GatewayText.Text == "" ? "" : " · " + GatewayText.Text);
         PortalHint.Visibility = limited ? Visibility.Visible : Visibility.Collapsed;
     }
 
     void OnReply(JsonObject o) => Dispatcher.BeginInvoke(() =>
     {
+        if (_closed) return;
+        if ((string?)o["event"] is "rtl-wifi-connect" or "rtl-wifi-scan" or "rtl-wifi-disconnect")
+        {
+            if ((string?)o["error"] is { Length: > 0 } code)
+            {
+                if (A.Service.CurrentState is { } state) Render(state);
+                SetRtlMessage(RtlWifi.Explain(code));
+            }
+            return;
+        }
         if ((string?)o["event"] != "wifi-connect") return;
         var error = (string?)o["error"] ?? "";
         if (error == "password needed")
@@ -179,6 +192,13 @@ public partial class WifiWindow : Window
     internal void Render(JsonObject o)
     {
         if (_closed) return;
+        RtlEntry.IsEnabled = true;
+        if (!_initialScan)
+        {
+            _initialScan = true;
+            if (!RtlWifi.Available(o) && (bool?)o["stationRetained"] != true) Scan();
+        }
+        if (RenderRtl(o)) return;
         var wifi = (string?)o["wifi"] ?? "";
         var ssid = (string?)o["ssid"] ?? "";
         var radio = (string?)o["radio"] ?? "";
@@ -187,7 +207,7 @@ public partial class WifiWindow : Window
         var connected = wifi == "connected";
 
         bool retained = (bool?)o["stationRetained"] == true;
-        bool showStation = mode == "concurrent" || retained;
+        bool showStation = !RtlWifi.Available(o) && (mode == "concurrent" || retained);
         NotConcurrent.Visibility = showStation ? Visibility.Collapsed : Visibility.Visible;
         Concurrent.Visibility = showStation ? Visibility.Visible : Visibility.Collapsed;
         ResumeButton.Visibility = retained ? Visibility.Visible : Visibility.Collapsed;

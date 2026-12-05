@@ -145,6 +145,8 @@ void test_probe(StaParams p, const uint8_t tk[16]) {
 
 #include "rtl_shared_hal_test.inc"
 
+void test_vendor_channel_programming();
+
 int main() {
   Radio radio;
   RtlStaDevice dev(radio, 44);
@@ -210,6 +212,7 @@ int main() {
   }
   test_probe(p, tk);
   shared_hal_test::run();
+  test_vendor_channel_programming();
 
   RxFrame out{};
   auto rx = [&](const std::vector<uint8_t> &bytes, bool fcs = false, bool crc = false) {

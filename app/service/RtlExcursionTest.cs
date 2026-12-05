@@ -116,7 +116,7 @@ public sealed partial class Supervisor
         line.Length <= 140 && ProbeReadbackLog.IsMatch(line);
 
     static readonly System.Text.RegularExpressions.Regex ProbeReadbackLog = new(
-        @"\Artl-sta: (?:probe-context=(?:device|awdl|channels|band|width|port|halrf|dbcc)|" +
+        @"\Artl-sta: (?:probe-context=(?:device|awdl|channels|band|width|port|halrf|dbcc|baseband)|" +
         @"probe-rf phase=(?:home|visit|return) a=(?:ok|io|channel|band|width) b=(?:ok|parked|io|channel|band|width) " +
         @"da=(?:ok|io|channel|band|width) db=(?:ok|io|channel|band|width) lock=(?:ok|io|busy))\z");
 

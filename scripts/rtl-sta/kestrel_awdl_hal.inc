@@ -141,6 +141,14 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
       std::fprintf(stderr, "rtl-sta: probe-rf phase=%s a=%s b=%s da=%s db=%s lock=%s\n",
                    phase, probe_field(a), probe_field(b), probe_field(da), probe_field(db),
                    lock_io ? "io" : busy ? "busy" : "ok");
+    // halbb_ctrl_ch_8852c programs PHY0's center frequency and SCO
+    // compensation separately from the analog and digital RF channel registers.
+    const uint32_t center = _device.rtw_read32_wide(0x14e30);
+    const uint32_t sco = _device.rtw_read32_wide(0x14974);
+    const uint32_t mhz = 5000u + 5u * ch;
+    const uint32_t expected_sco = ((1u << 18) + mhz / 2u) / mhz;
+    if (center == 0xffffffff || sco == 0xffffffff || (center & 0x1fffu) != mhz ||
+        (sco & 0x7fu) != expected_sco) return probe_context("baseband");
     return correct;
   };
   auto muted = [&] {
@@ -153,7 +161,13 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
   };
   auto tune = [&](uint8_t ch, const char *phase) {
     try {
-      fast_retune(ch);
+      // rtw8852c_set_channel programs BB (including its reset) before RF.
+      // Generic fast_retune skips BB center/SCO and resets BB after the RF
+      // write. Keep the association's MAC context, and perform the C852 PHY
+      // sequence while CMAC TX is muted. No calibrations that emit RF tones.
+      kestrel_halbb_ctrl_bw_ch(_halbb_ctx, ch, ch, CHANNEL_WIDTH_20, _cur_band_type);
+      set_txpwr_dbm(static_cast<int16_t>(_txpwr_dbm_q2 + _txpwr_offset_qdb));
+      vnd_rf_tune(_cur_band_type, ch, CHANNEL_WIDTH_20, /*diag=*/false);
       return tuned(ch, phase, false, true);
     } catch (...) {
       return false;
@@ -163,6 +177,7 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
   return_failed = false;
   const char *invalid = nullptr;
   if (!_halrf_ctx) invalid = "halrf";
+  else if (!_halbb_ctx) invalid = "baseband";
   else if (_variant != ChipVariant::C8852C || !_pcie) invalid = "device";
   else if (_awdl_port_owned) invalid = "awdl";
   else if (home != 36 || target != 149 || _cur_primary != home || _cur_center != home) invalid = "channels";

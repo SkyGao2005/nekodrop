@@ -11,7 +11,7 @@ namespace NekoDrop.Service;
 /// comes from the saved profile; only SYSTEM or an administrator may read it
 /// in clear (WLAN_PROFILE_GET_PLAINTEXT_KEY).
 /// </summary>
-public static class Wlan
+public static partial class Wlan
 {
     public sealed record Network(string Ssid, string Bssid, int Channel, string Security, string? Passphrase,
                                  string? PskHex, bool Open);

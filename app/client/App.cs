@@ -793,6 +793,24 @@ public sealed class App : Application
             ("history", () => new HistoryWindow(), 0),
             ("wifi", () => { var w = new WifiWindow(); w.Render(wifiState); return w; }, 0),
             ("wifi-windows", () => { var w = new WifiWindow(); wifiState["mode"] = "ondemand"; w.Render(wifiState); return w; }, 0),
+            ("wifi-rtl", () =>
+            {
+                var w = new WifiWindow();
+                w.Render(new JsonObject
+                {
+                    ["rtlWifiAvailable"] = true, ["rtlWifiState"] = "idle", ["radio"] = "off",
+                    ["rtlWifiNetworks"] = new JsonArray(
+                        new JsonObject { ["ssid"] = "Home-5G", ["bssid"] = "02:00:00:00:00:01", ["channel"] = 36, ["dbm"] = -48, ["current"] = true },
+                        new JsonObject { ["ssid"] = "Office", ["bssid"] = "02:00:00:00:00:02", ["channel"] = 44, ["dbm"] = -60 },
+                        new JsonObject { ["ssid"] = "Guest", ["bssid"] = "02:00:00:00:00:03", ["channel"] = 6, ["dbm"] = -73 }),
+                });
+                if (w.RtlEntry.Visibility != Visibility.Visible || w.RtlPanel.Visibility == Visibility.Visible)
+                    throw new InvalidOperationException("C852 entry must be visible before Wi-Fi opt-in");
+                w.RtlEntry.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+                if (w.RtlPanel.Visibility != Visibility.Visible || w.RtlNetworks.Items.Count != 3)
+                    throw new InvalidOperationException("C852 entry did not open the network picker");
+                return w;
+            }, 0),
             ("tray", () => { var m = new TrayMenu(); m.Loaded += (_, _) => m.OpenModes(); return m; }, 0),
             ("main-receiving", () => { Settings.DeviceView = "radar"; asking.Receiving = true; asking.Progress = 0.6; asking.Status = $"{L.F("req.receivingPct", 0.6)} · 46.2 MB/s"; return Main("ready"); }, 0),
             ("main-done", () => { asking.Receiving = false; var w = Main("ready"); w.Loaded += (_, _) => Dispatcher.BeginInvoke(Model.RaiseStored); return w; }, 0),
@@ -1476,7 +1494,7 @@ public sealed class App : Application
 
     System.Windows.Threading.DispatcherTimer? _lookTimer;
 
-    bool HasActiveTransfer() =>
+    internal bool HasActiveTransfer() =>
         Model.Devices.Any(d => d.Busy) || Model.Requests.Count > 0 || _airDropActive.Count > 0 || _sendInfo.Count > 0;
 
     /// <summary>
@@ -1909,7 +1927,8 @@ public sealed class App : Application
 
     void OnServiceState(JsonObject o)
     {
-        var radio = (string?)o["radio"];
+        bool standaloneWifi = RtlWifi.OwnsStation(o);
+        var radio = standaloneWifi ? "off" : (string?)o["radio"];
         // A radio (re)start recreates awdl0: the engine's sockets belong to the old
         // interface, so it starts over on the new one.
         // Not when the engine has no awdl0 yet (it binds to the new one by itself):
@@ -1930,7 +1949,7 @@ public sealed class App : Application
         Model.ModeChanging = (bool?)o["modeChanging"] ?? false;
         Model.Channel = (int?)o["channel"] ?? 0;
         Model.Ssid = WifiPortal.ConnectedSsid(o);
-        Model.Air = card == "" && stateMode != "off" ? "no_adapter" : radio switch
+        Model.Air = standaloneWifi ? "off" : card == "" && stateMode != "off" ? "no_adapter" : radio switch
         {
             "on" => "ready",
             "starting" => "starting",
@@ -1940,7 +1959,7 @@ public sealed class App : Application
         var channel = (int?)o["channel"] ?? 0;
         var wifi = (string?)o["wifi"] ?? "";
         var mode = (string?)o["mode"];
-        Model.Status = radio switch
+        Model.Status = standaloneWifi ? L.T("wifi.rtl.paused") : radio switch
         {
             "on" => L.F("status.on", channel),
             "starting" => L.T("status.starting"),
@@ -1951,7 +1970,7 @@ public sealed class App : Application
         Model.Detail = radio == "error" ? (string?)o["detail"] ?? "" :
             fallback != "" ? L.F("wifi.fallback", UnsupportedNetworkText(fallback)) :
             wifi == "" ? "" : wifi.StartsWith("unsupported") ? "Wi-Fi：" + wifi[13..] : "Wi-Fi：" + WifiText(wifi);
-        Model.ModeNotice = radio == "error" || fallback != "" || wifi.StartsWith("unsupported") || wifi == "failed"
+        Model.ModeNotice = standaloneWifi ? L.T("wifi.rtl.paused") : radio == "error" || fallback != "" || wifi.StartsWith("unsupported") || wifi == "failed"
             ? Model.Detail : mode == "concurrent" && stateMode == "ondemand" ? L.T("mode.effectiveOnDemand") : "";
         _quickModes?.Observe(Model.Mode);
         RefreshTrayStatus();

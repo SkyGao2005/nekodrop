@@ -70,7 +70,7 @@ public sealed partial class Supervisor
             CancellationToken modeToken;
             lock (_lock)
             {
-                if (_cts.IsCancellationRequested || _wanted || State != RadioState.Off || _radio != null || _awdld != null ||
+                if (_cts.IsCancellationRequested || _rtlPendingReturn != null || _wanted || State != RadioState.Off || _radio != null || _awdld != null ||
                     _queuedStart == _wifiEpoch || _stoppingEpoch == _wifiEpoch ||
                     _wifiReconnect?.Completion.IsCompleted == false) return "busy";
                 _stationTest = reserved = true;

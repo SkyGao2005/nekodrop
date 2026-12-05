@@ -142,6 +142,16 @@ public sealed class ControlPipe(Supervisor sup)
                         break;
                     }
                     case "wifi-scan": sup.WifiScan((string?)cmd?["ssid"]); break;
+                    case "rtl-wifi-scan":
+                        await Send(writer, new JsonObject { ["event"] = "rtl-wifi-scan", ["error"] = sup.RtlWifiScan() });
+                        break;
+                    case "rtl-wifi-connect":
+                        await Send(writer, new JsonObject { ["event"] = "rtl-wifi-connect",
+                            ["error"] = sup.RtlWifiConnect((string?)cmd?["ssid"], (string?)cmd?["bssid"], (string?)cmd?["password"]) });
+                        break;
+                    case "rtl-wifi-disconnect":
+                        await Send(writer, new JsonObject { ["event"] = "rtl-wifi-disconnect", ["error"] = sup.RtlWifiDisconnect() });
+                        break;
                     case "wifi-connect":
                     {
                         var why = sup.WifiConnect((string?)cmd?["ssid"] ?? "", (string?)cmd?["password"],
