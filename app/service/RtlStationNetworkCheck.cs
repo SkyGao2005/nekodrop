@@ -14,11 +14,27 @@ internal static class RtlStationNetworkCheck
 {
     const string Host = "www.microsoft.com";
 
-    internal static async Task<string> RunAsync(Guid tapId, CancellationToken token)
+    internal sealed record Sample(int Index, string Media, string Dhcp, string Gateway,
+                                  string Dns, string Https, int Bytes, bool BodyComplete)
+    {
+        public bool Downloaded => Index > 0 && Media == "up" && Dhcp == "lease" &&
+            Dns == "ok" && int.TryParse(Https, out int status) && status is >= 200 and < 300 &&
+            BodyComplete && Bytes > 0;
+
+        public override string ToString() =>
+            $"ifindex={Index} media={Media} dhcp={Dhcp} gateway={Gateway} dns={Dns} https={Https}" +
+            (Bytes >= 0 ? $" bytes={Bytes} body={(BodyComplete ? "ok" : "incomplete")}" : "");
+    }
+
+    internal static async Task<string> RunAsync(Guid tapId, CancellationToken token, bool downloadSample = false) =>
+        (await MeasureAsync(tapId, token, downloadSample)).ToString();
+
+    internal static async Task<Sample> MeasureAsync(Guid tapId, CancellationToken token, bool downloadSample)
     {
         var wait = Stopwatch.StartNew();
         string media = "missing", dhcp = "unknown", gateway = "not-run", dns = "not-run", https = "not-run";
-        int index = 0;
+        int index = 0, bytes = downloadSample ? 0 : -1;
+        bool complete = false;
         try
         {
             while (wait.Elapsed < TimeSpan.FromSeconds(20))
@@ -48,13 +64,26 @@ internal static class RtlStationNetworkCheck
                         https = "failed";
                         using var handler = new SocketsHttpHandler
                         {
-                            UseProxy = false, AllowAutoRedirect = false, UseCookies = false,
+                            UseProxy = false, AllowAutoRedirect = false, UseCookies = false, MaxResponseDrainSize = 0,
                             ConnectCallback = (_, ct) => Connect(index, source.Address, addresses, ct)
                         };
                         using var client = new HttpClient(handler);
-                        using var request = new HttpRequestMessage(HttpMethod.Head, $"https://{Host}/");
+                        using var request = new HttpRequestMessage(downloadSample ? HttpMethod.Get : HttpMethod.Head, $"https://{Host}/");
                         using var reply = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
                         https = ((int)reply.StatusCode).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        if (downloadSample && reply.IsSuccessStatusCode)
+                        {
+                            const int limit = 64 * 1024;
+                            using var body = await reply.Content.ReadAsStreamAsync(deadline.Token);
+                            var buffer = new byte[8192];
+                            while (bytes < limit)
+                            {
+                                int read = await body.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, limit - bytes)), deadline.Token);
+                                if (read == 0) break;
+                                bytes += read;
+                            }
+                            complete = bytes > 0;
+                        }
                         break;
                     }
                 }
@@ -66,7 +95,7 @@ internal static class RtlStationNetworkCheck
         {
             // Report the last completed stage. IPs and resolver error strings stay local.
         }
-        return $"ifindex={index} media={media} dhcp={dhcp} gateway={gateway} dns={dns} https={https}";
+        return new(index, media, dhcp, gateway, dns, https, bytes, complete);
     }
 
     static async ValueTask<Stream> Connect(int index, IPAddress source, IPAddress[] peers, CancellationToken token)
@@ -115,6 +144,12 @@ internal static class RtlStationNetworkCheck
 
     internal static unsafe bool SelfTest()
     {
+        var sample = new Sample(50, "up", "lease", "no-reply", "ok", "206", 16384, true);
+        if (!sample.Downloaded || (sample with { Bytes = 0 }).Downloaded ||
+            (sample with { Https = "302" }).Downloaded || (sample with { Index = 0 }).Downloaded ||
+            (sample with { BodyComplete = false }).Downloaded ||
+            !Supervisor.RtlExcursionTiming("rtl-sta: excursion-timing home=36 target=149 out_us=1300 dwell_us=20000 back_us=1400") ||
+            Supervisor.RtlExcursionTiming("rtl-sta: excursion-timing home=36 target=149 out_us=1 dwell_us=20000 back_us=other")) return false;
         // DNS_RECORDW.Data starts at byte 32 in the Windows x64 SDK.
         if (sizeof(DnsRecordHeader) != 32) return false;
         byte* answer = stackalloc byte[36];

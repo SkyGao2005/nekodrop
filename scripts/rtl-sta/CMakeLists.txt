@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-2.0-only
 set(IWX "${NEKODROP_ROOT}/iwxradio/src")
 set(MT "${NEKODROP_ROOT}/mtradio/src")
-add_library(rtl_station STATIC rtl_sta_main.cpp rtl_sta_device.cpp "${MT}/ccmp.cpp"
+add_library(rtl_station STATIC rtl_sta_main.cpp rtl_sta_device.cpp rtl_coex_pipe.cpp "${MT}/ccmp.cpp"
     "${IWX}/wifi_sta.cpp" "${IWX}/crypto.cpp" "${IWX}/wpa3.cpp" "${IWX}/tap.cpp")
 target_include_directories(rtl_station PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}" "${IWX}" "${MT}")
+target_include_directories(rtl_station BEFORE PRIVATE "${WINAWDL_ROOT}/radio")
 target_compile_features(rtl_station PUBLIC cxx_std_20)
 target_compile_definitions(rtl_station PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(rtl_station PUBLIC devourer bcrypt setupapi advapi32)
@@ -13,10 +14,13 @@ endif()
 
 add_executable(rtl_sta_device_test rtl_sta_device_test.cpp)
 target_link_libraries(rtl_sta_device_test PRIVATE rtl_station)
+add_executable(rtl_coex_pipe_test rtl_coex_pipe_test.cpp)
+target_include_directories(rtl_coex_pipe_test PRIVATE "${WINAWDL_ROOT}/radio")
+target_link_libraries(rtl_coex_pipe_test PRIVATE rtl_station)
 add_executable(rtl_sta_profile_test rtl_sta_profile_test.cpp)
 target_include_directories(rtl_sta_profile_test PRIVATE "${IWX}")
 target_compile_features(rtl_sta_profile_test PRIVATE cxx_std_20)
-foreach(test rtl_sta_device_test rtl_sta_profile_test)
+foreach(test rtl_sta_device_test rtl_sta_profile_test rtl_coex_pipe_test)
     set_target_properties(${test} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
     if(MSVC)
         target_compile_options(${test} PRIVATE /UNDEBUG /utf-8)

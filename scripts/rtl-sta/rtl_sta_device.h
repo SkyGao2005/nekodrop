@@ -32,6 +32,17 @@ public:
   bool sta_add_rx_ba(unsigned, uint16_t, uint16_t) override { return false; }
   bool sta_remove_rx_ba(unsigned) override { return false; }
   void sta_leave() override;
+  // A separate AWDL identity on the same tuned channel, after WPA2 has installed its PTK.
+  bool arm_awdl(const uint8_t own[6], const uint8_t bssid[6]);
+  bool send_awdl(const uint8_t *radiotap_mpdu, size_t len);
+  bool disarm_awdl();
+  bool awdl_armed() const { return _awdl_armed; }
+
+  struct Excursion {
+    uint64_t out_us = 0, dwell_us = 0, back_us = 0;
+    bool return_failed = false;
+  };
+  bool excursion(uint8_t target, Excursion &result);
   bool restore_failed() const { return _restore_failed; }
   const StaParams &sta_params() const override { return _params; }
 
@@ -55,6 +66,10 @@ private:
   bool _armed = false;
   bool _restore_failed = false;
   bool _associated = false;
+  bool _awdl_armed = false, _awdl_attempted = false;
+  unsigned _probe_attempts = 0;
+  bool _probe_failed = false;
+  std::array<uint8_t, 6> _awdl_addr{};
   KeySlot _pairwise;
   std::array<KeySlot, 4> _group;
   uint64_t _tx_pn = 0;

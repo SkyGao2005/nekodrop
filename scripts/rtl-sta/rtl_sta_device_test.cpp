@@ -2,17 +2,24 @@
 // No hardware: use the production CNG CCMP implementation in both directions.
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 #include "IRadio.h"
 #include "rtl_sta_device.h"
+#include "kestrel/MacRegAx.h"
 
 namespace {
 struct Radio final : IRadio {
   bool c852 = true, arm_ok = true, clear_ok = true;
   unsigned arms = 0, clears = 0;
+  uint8_t channel = 44;
+  bool probe_ok = true, return_failed = false;
+  unsigned probes = 0, awdl_arms = 0, awdl_clears = 0;
+  std::vector<uint8_t> awdl_tx;
   uint16_t last_aid = 0;
   std::vector<uint8_t> last_tx;
   void Init(Action_ParsedRadioPacket, SelectedChannel) override {}
@@ -20,7 +27,7 @@ struct Radio final : IRadio {
   void StartRxLoop(Action_ParsedRadioPacket) override {}
   void SetMonitorChannel(SelectedChannel) override {}
   void SetCcaMode(bool) override {}
-  SelectedChannel GetSelectedChannel() override { return {44, 0, CHANNEL_WIDTH_20, 0}; }
+  SelectedChannel GetSelectedChannel() override { return {channel, 0, CHANNEL_WIDTH_20, 0}; }
   devourer::AdapterCaps GetAdapterCaps() override {
     devourer::AdapterCaps caps;
     caps.generation = devourer::ChipGeneration::Kestrel;
@@ -34,6 +41,18 @@ struct Radio final : IRadio {
     return arm_ok;
   }
   bool ClearStationIdentity() override { ++clears; return clear_ok; }
+  bool ArmConcurrentAwdl(const devourer::MacAddr &) override { ++awdl_arms; return true; }
+  bool ClearConcurrentAwdl() override { ++awdl_clears; return true; }
+  bool SendConcurrentAwdl(const uint8_t *buf, size_t n) override {
+    awdl_tx.assign(buf, buf + n);
+    return true;
+  }
+  bool ProbeStationChannel(uint8_t target, uint64_t &out, uint64_t &dwell, uint64_t &back, bool &failed) override {
+    ++probes;
+    failed = return_failed;
+    out = 111; dwell = 20000; back = 222;
+    return probe_ok && target == 149;
+  }
   bool send_packet(const uint8_t *buf, size_t n) override {
     last_tx.assign(buf, buf + n);
     return true;
@@ -48,6 +67,7 @@ void check(bool value, const char *what) {
 }
 
 constexpr std::array<uint8_t, 6> ap{2, 1, 2, 3, 4, 1}, own{2, 1, 2, 3, 4, 2};
+constexpr std::array<uint8_t, 6> awdl_own{2, 1, 2, 3, 4, 3}, awdl_bssid{0, 0x25, 0, 0xff, 0x94, 0x73};
 constexpr std::array<uint8_t, 6> group{0x33, 0x33, 0, 0, 0, 1};
 std::vector<uint8_t> frame(bool downlink, bool multicast = false, uint8_t tid = 0) {
   std::vector<uint8_t> f(34, 0);
@@ -61,7 +81,54 @@ std::vector<uint8_t> frame(bool downlink, bool multicast = false, uint8_t tid = 
   f[24] = tid;
   return f;
 }
+
+void test_probe(StaParams p, const uint8_t tk[16]) {
+  auto associate = [&](RtlStaDevice &dev) {
+    check(dev.sta_join(p) && dev.sta_associated(7, 1) && dev.sta_set_key(false, 0, tk), "probe association");
+  };
+  RtlStaDevice::Excursion round;
+  Radio radio;
+  p.channel = radio.channel = 36;
+  RtlStaDevice dev(radio, 36);
+  check(!dev.excursion(149, round), "requires an association");
+  associate(dev);
+  check(!dev.excursion(44, round) && !dev.excursion(36, round) && radio.probes == 0, "only visit channel 149");
+  for (unsigned i = 1; i <= 3; ++i) {
+    check(dev.excursion(149, round) && radio.probes == i && round.out_us == 111 && round.dwell_us == 20000 &&
+          round.back_us == 222 && !round.return_failed && !dev.restore_failed(), "three independent trips on one PTK");
+  }
+  check(!dev.excursion(149, round) && radio.probes == 3 && !dev.arm_awdl(awdl_own.data(), awdl_bssid.data()),
+        "fourth probe and concurrent AWDL refused");
+
+  for (bool unsafe : {false, true}) {
+    Radio failing;
+    failing.channel = 36;
+    RtlStaDevice bad(failing, 36);
+    associate(bad);
+    failing.probe_ok = false;
+    failing.return_failed = unsafe;
+    check(!bad.excursion(149, round) && bad.restore_failed() == unsafe && round.return_failed == unsafe,
+          "classify failed return separately");
+    check(!bad.excursion(149, round) && failing.probes == 1 && !bad.arm_awdl(awdl_own.data(), awdl_bssid.data()),
+          "failure closes the experiment");
+    if (unsafe) {
+      auto up = frame(false);
+      up[1] |= 0x40;
+      check(bad.sta_transmit(up.data(), up.size(), {}, true) < 0 && failing.last_tx.empty(),
+            "failed return bars station TX");
+    }
+  }
+  Radio coex;
+  coex.channel = 36;
+  RtlStaDevice same_channel(coex, 36);
+  associate(same_channel);
+  check(same_channel.arm_awdl(awdl_own.data(), awdl_bssid.data()) && !same_channel.excursion(149, round) &&
+        same_channel.disarm_awdl() && !same_channel.excursion(149, round) && coex.probes == 0,
+        "standalone probe excludes even a previously disarmed AWDL port");
+}
 } // namespace
+
+#include "rtl_shared_hal_test.inc"
 
 int main() {
   Radio radio;
@@ -93,6 +160,32 @@ int main() {
     return ccmp::packet_number(clear.data() + 26);
   };
   check(sent_pn() == 1 && dev.sta_set_key(false, 0, tk) && sent_pn() == 2, "reinstall preserves uplink PN");
+  RtlStaDevice::Excursion probe;
+  check(!dev.excursion(149, probe) && radio.probes == 0, "home channel must be 36");
+  check(!dev.arm_awdl(own.data(), awdl_bssid.data()) && !dev.arm_awdl(awdl_own.data(), ap.data()) &&
+        dev.arm_awdl(awdl_own.data(), awdl_bssid.data()) && dev.arm_awdl(awdl_own.data(), awdl_bssid.data()) &&
+        radio.awdl_arms == 1 && dev.awdl_armed(), "distinct AWDL role installed once");
+  std::vector<uint8_t> wire(48, 0);
+  wire[2] = 8; wire[8] = 0xd0;
+  std::copy(awdl_own.begin(), awdl_own.end(), wire.begin() + 18);
+  std::copy(awdl_bssid.begin(), awdl_bssid.end(), wire.begin() + 24);
+  constexpr uint8_t action[] = {0x7f, 0, 0x17, 0xf2, 8};
+  std::copy_n(action, sizeof(action), wire.begin() + 32);
+  check(dev.send_awdl(wire.data(), wire.size()) && !radio.awdl_tx.empty() &&
+        std::equal(wire.begin() + 8, wire.end(), radio.awdl_tx.end() - 40), "AWDL action takes its own TX role");
+  wire[8] = 0x08;
+  constexpr uint8_t snap[] = {0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0};
+  std::copy_n(snap, sizeof(snap), wire.begin() + 32);
+  check(dev.send_awdl(wire.data(), wire.size()), "AWDL data accepted");
+  for (auto offset : {9, 18, 24, 36}) {
+    wire[offset] ^= 1;
+    check(!dev.send_awdl(wire.data(), wire.size()), "foreign or malformed AWDL frames refused");
+    wire[offset] ^= 1;
+  }
+  check(sent_pn() == 3 && dev.disarm_awdl() && !dev.send_awdl(wire.data(), wire.size()) && radio.awdl_clears == 1,
+        "AWDL leaves WPA PN intact and teardown stops its TX");
+  test_probe(p, tk);
+  shared_hal_test::run();
 
   RxFrame out{};
   auto rx = [&](const std::vector<uint8_t> &bytes, bool fcs = false, bool crc = false) {

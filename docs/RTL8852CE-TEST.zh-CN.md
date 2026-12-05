@@ -63,3 +63,11 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$report" -OutDir "$runD
 4. 程序结束后检查 Windows Wi-Fi 和网页访问。异常退出时也保留桌面记录。原厂驱动恢复工具位于开始菜单“nekodrop - restore Windows Wi-Fi”。
 
 首版实验使用 20 MHz、WPA2-Personal/AES 及非 DFS 主信道，WPA3、强制 PMF 和企业认证仍待实现或验证。结果中的 `state=connected` 表示 Wi-Fi 密钥已安装；`ifindex`、`dhcp`、`gateway`、`dns` 和 `https` 分别记录数据路径的实测结果。同信道及跨信道 AirDrop 并发需要后续独立验收。
+
+## 在当前路由器上验证换台或同信道并发
+
+安装对应测试版后，在 Windows 已恢复原厂 Wi-Fi、NekoDrop 已暂停 AirDrop 时双击 `scripts/test-rtl-coex.cmd`。保持同目录的 `test-rtl-station.ps1`。脚本询问后输入 Y，结束时桌面会生成 `nekodrop-coex-*.txt`。服务根据所连接路由器的实际主信道选择实验，限定 RTL8852CE 和已有 WPA2-Personal/AES 连接。
+
+- **36**：先从 TAP 连接 HTTPS，再短暂切到 149 被动监听，回到 36 后用同一 TAP 建立新的 HTTPS 连接并读取数据。共三次。每次记录硬件调谐耗时和读到的字节数。这一步测量同一 Wi-Fi 连接能否承受短暂离开主信道。
+- **6、44 或 149**：在 AP 的主信道启用 AWDL。脚本提示可以传文件后，在原有 NekoDrop 窗口向 iPhone 发送一个 ZIP，并从 iPhone 原样发回。同时服务定期用 TAP 读取 HTTPS 数据。结束后核对往返 SHA-256、会话期间的联网记录和 Wi-Fi 恢复结果。
+- **其他信道**：脚本报告实际信道后退出，路由器设置无需更改。

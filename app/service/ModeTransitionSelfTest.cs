@@ -9,6 +9,25 @@ static class ModeTransitionSelfTest
         void Check(bool ok, string why) { if (!ok) failures.Add("mode transition: " + why); }
 
         Check(RtlStationNetworkCheck.SelfTest(), "RTL station scoped DNS reads only IPv4 answers");
+        Check(new[] { 6, 44, 149 }.All(ch => Supervisor.RtlTestPlan(true, ch) == Supervisor.RtlTrial.SameChannel) &&
+              Supervisor.RtlTestPlan(true, 36) == Supervisor.RtlTrial.Excursion &&
+              new[] { 1, 40, 48, 100, 153, 165 }.All(ch => Supervisor.RtlTestPlan(true, ch) == Supervisor.RtlTrial.Unsupported) &&
+              Supervisor.RtlTestPlan(false, 36) == Supervisor.RtlTrial.Station, "C852 trial follows the currently associated AP");
+        var coex = new Supervisor.RtlCoexSession(149);
+        var ready = coex.Ready;
+        Check(!coex.ObserveRadio("rtl-coex: awdl-active unexpected") &&
+              !coex.ObserveAwdld("21:26:13 INFO : host interface awdl0, index 0") &&
+              !coex.ObserveAwdld("21:26:13 INFO : host interface vpn0, index 5"), "coex ignores unverified endpoints");
+        coex.ObserveRadio("rtl-coex: pipe-ready");
+        coex.ObserveAwdld("21:26:13 INFO : host interface awdl0, index 3");
+        Check(!ready.IsCompleted, "Wintun appearing alone does not mark AirDrop ready");
+        coex.ObserveRadio("rtl-coex: awdl-active");
+        Check(ready.IsCompletedSuccessfully && !coex.Ended.Task.IsCompleted, "the active AWDL identity and its host interface are both required");
+        Check(coex.ObserveRadio("rtl-coex: frames action_tx=27 action_rx=9 data_tx=5 data_rx=2") &&
+              !coex.ObserveRadio("rtl-coex: frames action_tx=4 action_rx=1 data_tx=1 data_rx=0 SSID=private"),
+              "coex records only numeric AWDL counters");
+        coex.ObserveRadio("rtl-coex: awdl-ended");
+        Check(coex.Ended.Task.IsCompletedSuccessfully && coex.Ended.Task.Result == "awdl_ended", "a dropped AWDL client ends the trial");
         const string tap = "{12345678-1234-1234-1234-123456789abc}", airMac = "02:11:22:33:44:55";
         var station = new Wlan.Network("IEEE", "02:01:02:03:04:05", 149, "WPA2-Personal", "password", null, false);
         const string expectedPmk = "F42C6FC52DF0EBEF9EBB4B90B38A5F902E83FE1B135A70E23AED762E9710A12E";

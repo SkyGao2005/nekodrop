@@ -71,7 +71,9 @@ public sealed class ControlPipe(Supervisor sup)
                 {
                     case "status": await Send(writer, sup.Snapshot()); break;
                     case "rtl-station-test":
+                    case "rtl-coex-test":
                     {
+                        bool coex = (string?)cmd?["do"] == "rtl-coex-test";
                         bool elevated = false;
                         try
                         {
@@ -86,7 +88,7 @@ public sealed class ControlPipe(Supervisor sup)
                         if (elevated)
                         {
                             using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                            var test = Task.Run(() => sup.TestRtlStation(stop.Token));
+                            var test = Task.Run(() => sup.TestRtlStation(stop.Token, coex));
                             // This one-shot command owns its connection; EOF (or a cancel line)
                             // interrupts the test and the supervisor hands Windows the card back.
                             Task closed = reader.ReadLineAsync(stop.Token).AsTask();
@@ -94,7 +96,7 @@ public sealed class ControlPipe(Supervisor sup)
                             stop.Cancel();
                             result = await test;
                         }
-                        await Send(writer, new JsonObject { ["event"] = "rtl-station-result", ["result"] = result });
+                        await Send(writer, new JsonObject { ["event"] = coex ? "rtl-coex-result" : "rtl-station-result", ["result"] = result });
                         return;
                     }
                     case "client-open": sup.ClientOpened(); break;

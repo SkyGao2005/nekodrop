@@ -135,14 +135,16 @@ public sealed partial class Supervisor : IDisposable
             {
                 ["event"] = "state",
                 ["rtlStationTestProtocol"] = 1,
-                ["radio"] = State.ToString().ToLowerInvariant(),
+                ["rtlCoexTestProtocol"] = 1,
+                ["rtlCoexTest"] = _coexTest != null,
+                ["radio"] = (_coexTest?.DisplayState ?? State).ToString().ToLowerInvariant(),
                 ["mode"] = _cfg.Mode.ToString().ToLowerInvariant(),
                 ["modeChanging"] = _queuedStart == _wifiEpoch || _stoppingEpoch == _wifiEpoch || _stationModeEpoch == _wifiEpoch,
                 ["stationRetained"] = _stationRetained,
                 // What the card actually runs (#32): an RTL8852CE set to Concurrent runs
                 // on demand, and the client's Bluetooth wake-up has to know that.
                 ["effectiveMode"] = EffectiveMode().ToString().ToLowerInvariant(),
-                ["channel"] = _channel,
+                ["channel"] = _coexTest?.Channel ?? _channel,
                 ["country"] = _cfg.Country,
                 ["fastUnlock"] = _cfg.FastUnlock,
                 ["coexPlan"] = _cfg.CoexPlan,
@@ -790,6 +792,7 @@ public sealed partial class Supervisor : IDisposable
     {
         lock (_lock)
         {
+            if (_coexTest?.DisplayState == RadioState.On) Say("rtl-coex: transfer-ended");
             if (EffectiveMode() == NetMode.OnDemand && State == RadioState.On && _cfg.QuickReleaseOnDemand)
                 _quickReleaseAt = DateTime.UtcNow + TimeSpan.FromSeconds(5);
         }
@@ -850,8 +853,8 @@ public sealed partial class Supervisor : IDisposable
             if (background)
             {
                 if (_cts.IsCancellationRequested) return;
-                if (CanSkipModeStop(_wanted, _stoppingEpoch == _wifiEpoch, _vendorDriverReturned, State,
-                                    _radio is null && _awdld is null)) return;
+                if (_coexTest is null && CanSkipModeStop(_wanted, _stoppingEpoch == _wifiEpoch, _vendorDriverReturned, State,
+                                                         _radio is null && _awdld is null)) return;
             }
             _wanted = false;
             _stationRetained = false;
@@ -1278,11 +1281,13 @@ public sealed partial class Supervisor : IDisposable
         }
     }
     static readonly object _probeLock = new();
-    void StartAwdld(int channel)
+    void StartAwdld(int channel) => _awdld = SpawnAwdld(channel, _awdlHe80, OnAwdldLine);
+
+    Process SpawnAwdld(int channel, bool highThroughput, Action<string> onLine)
     {
         string exe = Path.Combine(_root, "awdl", "awdld.exe");
         string[] args = ["-c", channel.ToString()];
-        if (_awdlHe80)
+        if (highThroughput)
         {
             if (AwdldTakesHighThroughput(exe)) args = ["-c", channel.ToString(), "-H", "-M", "1500"];
             else Say("awdld does not take -H/-M (built from source?): starting without high throughput");
@@ -1292,7 +1297,7 @@ public sealed partial class Supervisor : IDisposable
             if (AwdldTakesFixedAddress(exe)) args = [.. args, "-a", StableAwdlMac()];
             else Say("awdld does not take -a (built from source?): the AWDL address changes every run");
         }
-        _awdld = Spawn(exe, args, OnAwdldLine);
+        return Spawn(exe, args, onLine);
     }
 
     /// <summary>

@@ -19,4 +19,18 @@ invoke(["--sta-only"], b"ssid=partial\n\n", 1, ["rtl-sta: error=profile", "rtl-s
 # The valid header and quit are delivered together. The CLI acknowledges
 # shutdown before opening the PCI proxy, including on a CI host with no C852.
 invoke(["--sta-only"], profile + b"quit\r\n", 0, ["rtl-sta: stopped"])
-print("RTL standalone CLI OK")
+invoke(["--sta-awdl", "44"], profile + b"quit\n", 0, ["rtl-sta: stopped"])
+invoke(["--sta-awdl", "149"], profile + b"quit\n", 1, ["rtl-sta: error=coex-channel", "rtl-sta: state=failed"])
+invoke(["--sta-awdl", "44x"], b"", 2, [])
+invoke(["--sta-awdl"], b"", 2, [])
+invoke(["--sta-awdl", "36"], b"", 2, [])
+home36 = profile.replace(b"channel=44", b"channel=36")
+invoke(["--sta-channel-probe", "149"], home36 + b"quit\n", 0, ["rtl-sta: stopped"])
+invoke(["--sta-channel-probe", "149"], home36 + b"probe\n", 1,
+       ["rtl-sta: error=probe-command", "rtl-sta: state=failed"])
+invoke(["--sta-channel-probe", "149"], profile.replace(b"channel=44", b"channel=149"), 1,
+       ["rtl-sta: error=excursion-failed", "rtl-sta: state=failed"])
+invoke(["--sta-channel-probe", "149"], profile + b"quit\n", 1,
+       ["rtl-sta: error=excursion-failed", "rtl-sta: state=failed"])
+invoke(["--sta-channel-probe", "44"], b"", 2, [])
+print("RTL station, concurrent and channel probe CLI OK")

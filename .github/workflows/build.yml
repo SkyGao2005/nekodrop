@@ -56,6 +56,13 @@ jobs:
           dotnet-version: '8.0.x'
       - name: RTL receive log regression tests
         run: python -B scripts/test_analyze_rtl_rx.py
+      - name: RTL station test launcher (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $errors = $tokens = $null
+          $file = (Resolve-Path 'scripts/test-rtl-station.ps1').Path
+          [void][System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+          if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
       - name: Rust (Apple ID sign-in)
         shell: pwsh
         run: |

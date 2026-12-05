@@ -310,11 +310,22 @@ text = edit(text, 'final RX counters', '  receiver.join();',
             """  receiver.join();
   if (session.rx.active.load(std::memory_order_relaxed))
     session.rx.report(logger, GetCurrentProcessId(), channel, "end");""")
-text = edit(text, 'standalone station entry', 'int main(int argc, char **argv) {', '''int run_rtl_sta();
+old_sta = '''int run_rtl_sta();
 
 int main(int argc, char **argv) {
   if (argc >= 2 && std::string_view(argv[1]) == "--sta-only")
-    return argc == 2 ? run_rtl_sta() : 2;''')
+    return argc == 2 ? run_rtl_sta() : 2;'''
+sta_dispatch = '''int run_rtl_sta(const char *option, const char *channel);
+
+int main(int argc, char **argv) {
+  if (argc >= 2) {
+    const std::string_view mode(argv[1]);
+    if (mode == "--sta-only") return argc == 2 ? run_rtl_sta(argv[1], nullptr) : 2;
+    if (mode == "--sta-awdl" || mode == "--sta-channel-probe")
+      return argc == 3 ? run_rtl_sta(argv[1], argv[2]) : 2;
+  }'''
+text = edit(text, 'C852 station mode dispatch', old_sta if old_sta in text else 'int main(int argc, char **argv) {',
+            sta_dispatch)
 radio.write_text(text, encoding='utf-8')
 (radio.parent / 'rtl_rx_stats.h').write_bytes((assets / 'rtl_rx_stats.h').read_bytes())
 

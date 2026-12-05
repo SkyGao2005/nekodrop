@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rtl_sta_device.h"
+#include "rtl_coex_pipe.h"
 #include "rtl_sta_profile.h"
 #include "wifi_sta.h"
 
@@ -20,6 +21,8 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 using State = WifiStation::State;
+enum class Mode { Station, Concurrent, ChannelProbe };
+enum class Command { Wait, Quit, Probe, Invalid };
 
 void report(const char *text) {
   std::printf("rtl-sta: %s\n", text);
@@ -82,15 +85,20 @@ public:
     return false;
   }
 
-  bool stopping() {
-    if (g_devourer_should_stop) return true;
+  Command poll() {
+    if (g_devourer_should_stop) return Command::Quit;
     char ch;
     for (;;) {
       auto input = next(ch);
-      if (input == Input::Wait) return false;
-      if (input == Input::Closed) return true;
-      if (ch == '\n' && (_command == "quit" || _command == "quit\r")) return true;
-      if (ch == '\n' || _command.size() >= 5) throw std::runtime_error("invalid bench control input");
+      if (input == Input::Wait) return Command::Wait;
+      if (input == Input::Closed) return Command::Quit;
+      if (ch == '\n') {
+        if (!_command.empty() && _command.back() == '\r') _command.pop_back();
+        auto command = _command == "quit" ? Command::Quit : _command == "probe" ? Command::Probe : Command::Invalid;
+        _command.clear();
+        return command;
+      }
+      if (_command.size() >= 6) return Command::Invalid;
       _command.push_back(ch);
     }
   }
@@ -107,22 +115,27 @@ struct Received {
 class Receiver {
   IRadio &_radio;
   const StaConfig &_cfg;
+  RtlCoexPipe *_awdl;
+  std::atomic<unsigned> _generation{0};
   std::mutex _mutex;
   std::deque<Received> _received;
   std::thread _thread;
 public:
   std::atomic<bool> done{false};
-  Receiver(IRadio &radio, const StaConfig &cfg) : _radio(radio), _cfg(cfg) {}
+  Receiver(IRadio &radio, const StaConfig &cfg, RtlCoexPipe *awdl) : _radio(radio), _cfg(cfg), _awdl(awdl) {}
   void start() {
     _thread = std::thread([this] {
       try {
         _radio.StartRxLoop([this](const Packet &packet) {
+          const unsigned gen = _generation.load();
+          if (gen & 1) return;
+          if (_awdl) _awdl->receive(packet);
           if (packet.RxAtrib.crc_err || packet.Data.size() < 24 || packet.Data.size() > 12000) return;
           const auto *f = packet.Data.data();
           if (std::memcmp(f + 10, _cfg.bssid, 6) != 0 ||
               (!(f[4] & 1) && std::memcmp(f + 4, _cfg.mac, 6) != 0)) return;
           std::lock_guard lock(_mutex);
-          if (_received.size() < 256)
+          if (gen == _generation.load() && _received.size() < 256)
             _received.push_back({{packet.Data.begin(), packet.Data.end()}, packet.RxAtrib.fcs_present,
                                  -110 + packet.RxAtrib.rssi[0]});
         });
@@ -135,6 +148,13 @@ public:
   void take(std::deque<Received> &frames) {
     std::lock_guard lock(_mutex);
     _received.swap(frames);
+  }
+  // Odd generations exclude frames during the passive retune; an RX worker
+  // that held an older DMA packet also fails the generation check above.
+  void change_generation() {
+    std::lock_guard lock(_mutex);
+    ++_generation;
+    _received.clear();
   }
   ~Receiver() {
     g_devourer_should_stop = true;
@@ -179,10 +199,19 @@ void station_message(const std::string &s) {
   else if (s.starts_with("station: the access point disconnected us")) report("error=ap-disconnected");
 }
 
-int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg) {
-  Receiver rx(radio, cfg);
-  rx.start();
+int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t target) {
   RtlStaDevice dev(radio, cfg.channel);
+  std::unique_ptr<RtlCoexPipe> awdl;
+  if (mode == Mode::Concurrent) {
+    rtl_coex::Mac infra;
+    std::copy_n(cfg.mac, infra.size(), infra.begin());
+    awdl = std::make_unique<RtlCoexPipe>(cfg.channel, infra, RtlCoexPipe::Hardware{
+        [&](const auto &own, const auto &bssid) { return dev.arm_awdl(own.data(), bssid.data()); },
+        [&](const uint8_t *p, size_t n) { return dev.send_awdl(p, n); },
+        [&] { return dev.disarm_awdl(); }});
+  }
+  Receiver rx(radio, cfg, awdl.get());
+  rx.start();
   WifiStation station(dev, station_message);
   std::string error;
   bool started = station.start(cfg, error);
@@ -194,12 +223,41 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg) {
   state_changed(station, previous);
   auto started_at = Clock::now(), sampled_at = started_at;
   int result = 0;
+  unsigned probes = 0;
+  bool listening = false;
+  bool awdl_ended = false;
+  bool excursion_return_failed = false;
   std::vector<uint8_t> eth, answer;
   std::deque<Received> frames;
-  while (!pipe.stopping()) {
+  for (;;) {
+    auto cmd = pipe.poll();
+    if (cmd == Command::Quit) break;
+    if (cmd != Command::Wait) {
+      if (cmd != Command::Probe || mode != Mode::ChannelProbe || station.state() != State::Running || probes >= 3) {
+        result = fail("error=probe-command");
+        break;
+      }
+      ++probes;
+      RtlStaDevice::Excursion timing{};
+      rx.change_generation();
+      const bool ok = dev.excursion(target, timing);
+      rx.change_generation();
+      std::printf("rtl-sta: excursion-timing home=%u target=%u out_us=%llu dwell_us=%llu back_us=%llu\n",
+          unsigned(cfg.channel), unsigned(target), static_cast<unsigned long long>(timing.out_us),
+          static_cast<unsigned long long>(timing.dwell_us), static_cast<unsigned long long>(timing.back_us));
+      if (!ok) {
+        excursion_return_failed = timing.return_failed;
+        result = fail(timing.return_failed ? "error=excursion-return" : "error=excursion-failed");
+        break;
+      }
+      report("excursion=done");
+    }
     auto now = Clock::now();
     if (rx.done.load()) { result = fail("error=radio-rx-stopped"); break; }
-    if (now - started_at >= std::chrono::minutes(3)) { result = fail("error=session-timeout"); break; }
+    if (now - started_at >= std::chrono::minutes(mode == Mode::Station ? 3 : 10)) {
+      result = fail("error=session-timeout");
+      break;
+    }
     station.tick(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
         now.time_since_epoch()).count()));
     state_changed(station, previous);
@@ -219,7 +277,21 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg) {
       dev.sta_transmit(answer.data(), answer.size(), basic, false);
     }
     if (station.state() == State::Running) {
-      if (now - sampled_at >= std::chrono::seconds(2)) { report_data(station); sampled_at = now; }
+      if (awdl && !awdl_ended) {
+        if (!listening && !awdl->start()) { result = fail("error=coex-pipe"); break; }
+        listening = true;
+        if (const char *error = awdl->poll()) {
+          if (std::string_view(error) != "error=coex-link-lost" || !awdl->active()) { result = fail(error); break; }
+          // awdld closes its radio link before the service closes station stdin.
+          if (!awdl->stop()) { result = fail("error=coex-identity"); break; }
+          awdl_ended = true;
+        }
+      }
+      if (now - sampled_at >= std::chrono::seconds(2)) {
+        report_data(station);
+        if (awdl) awdl->report_counts();
+        sampled_at = now;
+      }
       // Bounded drains give the RX and shutdown paths time even on a busy TAP.
       bool tap_ok = true;
       for (int i = 0; i < 32; ++i) {
@@ -233,13 +305,28 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg) {
     }
   }
   report_data(station);
+  if (awdl) {
+    if (!awdl->stop()) result = fail("error=coex-identity");
+    awdl->report_counts();
+  }
   station.stop();
-  if (dev.restore_failed()) return fail("error=clear-identity");
+  if (dev.restore_failed() && !excursion_return_failed) return fail("error=clear-identity");
   return result;
 }
 } // namespace
 
-int run_rtl_sta() {
+int run_rtl_sta(const char *option, const char *channel_arg) {
+  Mode mode = Mode::Station;
+  unsigned channel = 0;
+  if (std::string_view(option) != "--sta-only") {
+    mode = std::string_view(option) == "--sta-awdl" ? Mode::Concurrent : Mode::ChannelProbe;
+    if (!channel_arg) return 2;
+    const char *end = channel_arg + std::strlen(channel_arg);
+    auto parsed = std::from_chars(channel_arg, end, channel);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return 2;
+    if (channel != 6 && channel != 44 && channel != 149) return 2;
+    if (mode == Mode::ChannelProbe && channel != 149) return 2;
+  }
   install_devourer_signal_handlers();
   ControlPipe pipe;
   struct ProfileConfig : StaConfig {
@@ -250,7 +337,11 @@ int run_rtl_sta() {
   logger->events().configure(nullptr);
   try {
     if (!pipe.read_profile(cfg)) return fail("error=profile");
-    if (pipe.stopping()) { report("stopped"); return 0; }
+    if (mode == Mode::Concurrent && cfg.channel != channel) return fail("error=coex-channel");
+    if (mode == Mode::ChannelProbe && cfg.channel != 36) return fail("error=excursion-failed");
+    auto command = pipe.poll();
+    if (command == Command::Quit) { report("stopped"); return 0; }
+    if (command != Command::Wait) return fail("error=probe-command");
     auto card = devourer::PcieTransport::Open("win", logger, devourer::PcieTransport::Config{});
     if (!card) return fail("error=proxy-open");
     if (card->pci_vendor_id() != 0x10ec || card->pci_device_id() != 0xc852) return fail("error=wrong-card");
@@ -260,7 +351,10 @@ int run_rtl_sta() {
     auto radio = driver.CreateRadioPcie(std::move(card), config);
     if (!radio) return fail("error=radio-create");
     radio->InitWrite(SelectedChannel{cfg.channel, 0, CHANNEL_WIDTH_20, 0});
-    int result = pipe.stopping() ? 0 : serve(*radio, pipe, cfg);
+    command = pipe.poll();
+    int result = 0;
+    if (command == Command::Wait) result = serve(*radio, pipe, cfg, mode, static_cast<uint8_t>(channel));
+    else if (command != Command::Quit) result = fail("error=probe-command");
     radio->Stop();
     radio.reset();
     report("stopped");

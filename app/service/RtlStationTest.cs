@@ -9,6 +9,16 @@ public sealed partial class Supervisor
 {
     const string C852Id = @"PCI\VEN_10EC&DEV_C852";
     bool _stationTest;
+    RtlCoexSession? _coexTest;
+
+    internal enum RtlTrial { Station, SameChannel, Excursion, Unsupported }
+    internal static RtlTrial RtlTestPlan(bool coex, int apChannel) =>
+        !coex ? RtlTrial.Station : apChannel switch
+        {
+            6 or 44 or 149 => RtlTrial.SameChannel,
+            36 => RtlTrial.Excursion,
+            _ => RtlTrial.Unsupported,
+        };
 
     internal static bool RtlTestChannel(int ch) =>
         ch is >= 1 and <= 13 or 36 or 40 or 44 or 48 or 149 or 153 or 157 or 161 or 165;
@@ -20,7 +30,10 @@ public sealed partial class Supervisor
         "rtl-sta: error=session-timeout" or "rtl-sta: error=tap-read" or
         "rtl-sta: error=ap-not-heard" or "rtl-sta: error=ap-security" or "rtl-sta: error=authentication-timeout" or
         "rtl-sta: error=authentication-refused" or "rtl-sta: error=association-timeout" or
-        "rtl-sta: error=association-refused" or "rtl-sta: error=handshake-timeout" or "rtl-sta: error=ap-disconnected";
+        "rtl-sta: error=association-refused" or "rtl-sta: error=handshake-timeout" or "rtl-sta: error=ap-disconnected" or
+        "rtl-sta: error=coex-channel" or "rtl-sta: error=coex-pipe" or "rtl-sta: error=coex-identity" or
+        "rtl-sta: error=coex-protocol" or "rtl-sta: error=coex-link-lost" or
+        "rtl-sta: error=excursion-failed" or "rtl-sta: error=excursion-return" or "rtl-sta: error=probe-command";
 
     // Construct only the exact configuration of the active Windows connection.
     // The PMK is equivalent to a password; the caller writes it only to child stdin.
@@ -45,7 +58,7 @@ public sealed partial class Supervisor
         return $"ssid={n.Ssid}\nbssid={bssid}\nchannel={n.Channel}\npsk={key}\ntap={radioTapId}\nmac={own}\n\n";
     }
 
-    internal async Task<string> TestRtlStation(CancellationToken disconnected)
+    internal async Task<string> TestRtlStation(CancellationToken disconnected, bool coex = false)
     {
         if (!await _launchGate.WaitAsync(0, disconnected)) return "busy";
         bool reserved = false, attempted = false, tapUsed = false;
@@ -76,8 +89,11 @@ public sealed partial class Supervisor
             var initial = Wlan.Current(out var why, readKey: false, interfaceId: wifi);
             if (initial == null || why != "" || initial.Security != "WPA2-Personal" || !RtlTestChannel(initial.Channel))
                 return "need_wpa2_aes_channel";
+            var trial = RtlTestPlan(coex, initial.Channel);
+            if (trial == RtlTrial.Unsupported) return $"need_same_channel channel={initial.Channel}";
             var exe = Path.Combine(_root, "radio", "nekodrop-radio-rtl.exe");
             if (!File.Exists(exe)) return "radio_missing";
+            if (trial == RtlTrial.SameChannel && !File.Exists(Path.Combine(_root, "awdl", "awdld.exe"))) return "awdld_missing";
             var network = Wlan.Current(out why, interfaceId: wifi);
             if (network == null || why != "") return "unusable_profile";
             if (initial.Ssid != network.Ssid || initial.Bssid != network.Bssid ||
@@ -89,13 +105,26 @@ public sealed partial class Supervisor
             preferredSsid = network.Ssid;
             instanceId = card.InstanceId;
             attempted = true;
+            RtlCoexSession? simultaneous = null;
+            if (trial == RtlTrial.SameChannel)
+            {
+                simultaneous = new RtlCoexSession(network.Channel);
+                lock (_lock) _coexTest = simultaneous;
+                Publish();
+            }
+            else if (trial == RtlTrial.Excursion) Say("rtl-coex: channel-probe home=36 visit=149");
             Say($"rtl-sta: starting channel={network.Channel}");
             TakeCard(card, stop.Token);
             stop.Token.ThrowIfCancellationRequested();
             using var radioDeadline = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-            radioDeadline.CancelAfter(TimeSpan.FromSeconds(90));
+            radioDeadline.CancelAfter(TimeSpan.FromSeconds(trial switch
+            {
+                RtlTrial.SameChannel => 285, RtlTrial.Excursion => 120, _ => 90,
+            }));
             tapUsed = true;
-            result = await RunStationChild(exe, config, tapId, radioDeadline.Token);
+            result = trial == RtlTrial.Excursion
+                ? await RunRtlExcursionChild(exe, config, tapId, radioDeadline.Token)
+                : await RunStationChild(exe, config, tapId, radioDeadline.Token, simultaneous);
         }
         catch (OperationCanceledException) { result = "interrupted_or_timeout"; }
         catch (Exception e)
@@ -110,6 +139,8 @@ public sealed partial class Supervisor
             {
                 if (attempted)
                 {
+                    lock (_lock) _coexTest = null;
+                    if (coex) Publish();
                     try { if (tapUsed && TapNet.Release(tapId) != "") Say("rtl-sta: tap_release_failed"); }
                     finally
                     {
@@ -148,7 +179,7 @@ public sealed partial class Supervisor
         return result;
     }
 
-    async Task<string> RunStationChild(string exe, string config, Guid tapId, CancellationToken token)
+    async Task<string> RunStationChild(string exe, string config, Guid tapId, CancellationToken token, RtlCoexSession? coex)
     {
         var association = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         int connected = 0, lost = 0;
@@ -166,7 +197,11 @@ public sealed partial class Supervisor
                     Interlocked.Exchange(ref connected, 1);
                     association.TrySetResult(true);
                 }
-                else if (Volatile.Read(ref connected) != 0) Interlocked.Exchange(ref lost, 1);
+                else if (Volatile.Read(ref connected) != 0)
+                {
+                    Interlocked.Exchange(ref lost, 1);
+                    coex?.Ended.TrySetResult("station_link_lost");
+                }
                 if (line == "rtl-sta: state=failed") association.TrySetResult(false);
             }
             else if (RtlTestError(line))
@@ -178,16 +213,22 @@ public sealed partial class Supervisor
                      tx.StartsWith("tx=", StringComparison.Ordinal) && rx.StartsWith("rx=", StringComparison.Ordinal) &&
                      ulong.TryParse(tx.AsSpan(3), out var sent) && ulong.TryParse(rx.AsSpan(3), out var received))
                 Say($"rtl-sta: data tx={sent} rx={received}");
+            else if (coex != null && coex.ObserveRadio(line)) Say(line);
         }
-        using var child = Spawn(exe, ["--sta-only"], Observe, new UTF8Encoding(false));
+        using var child = Spawn(exe, coex == null ? ["--sta-only"] : ["--sta-awdl", coex.Channel.ToString()],
+                                Observe, new UTF8Encoding(false));
         string result;
         try
         {
             await child.StandardInput.WriteAsync(config.AsMemory(), token);
             await child.StandardInput.FlushAsync(token);
             var exited = child.WaitForExitAsync(token);
-            if (await Task.WhenAny(association.Task, exited).WaitAsync(token) == exited) result = "radio_exited";
+            var associating = Task.WhenAny(association.Task, exited);
+            var first = coex == null ? await associating.WaitAsync(token)
+                                     : await associating.WaitAsync(TimeSpan.FromSeconds(45), token);
+            if (first == exited) result = "radio_exited";
             else if (!await association.Task) result = "association_failed";
+            else if (coex != null) result = await RunConcurrentWindow(coex, child, tapId, token);
             else
             {
                 string report;
@@ -199,6 +240,7 @@ public sealed partial class Supervisor
                 result = state + " " + report;
             }
         }
+        catch (TimeoutException) when (coex != null) { result = "coex_bringup_timeout"; }
         finally
         {
             // EOF is the bench radio's documented stop command. The pipe also closes if
