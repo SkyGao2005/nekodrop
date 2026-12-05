@@ -19,6 +19,14 @@ static class ModeTransitionSelfTest
         const string physical = "rtl-sta: probe-rf phase=home a=ok b=parked da=ok db=ok lock=ok";
         Check(Supervisor.RtlProbeReadback(physical) && Supervisor.RtlProbeReadback("rtl-sta: probe-context=dbcc") &&
               !Supervisor.RtlProbeReadback(physical + " unknown=1"), "only bounded radio readback statuses are reported");
+        const string ddv = "rtl-sta: probe-ddv phase=visit stage=pre-lck a=149 b=36";
+        Check(Supervisor.RtlProbeReadback(ddv) && Supervisor.RtlProbeReadback("rtl-sta: probe-ddv phase=return stage=final a=io b=0") &&
+              Supervisor.RtlProbeReadback("rtl-sta: probe-ddv phase=home stage=final a=255 b=36") &&
+              !Supervisor.RtlProbeReadback(ddv.Replace("149", "256")) && !Supervisor.RtlProbeReadback(ddv.Replace("visit", "home")) &&
+              !Supervisor.RtlProbeReadback(ddv + " extra=unknown"), "DDV measurements contain only phase, stage and two channel fields");
+        const string ddvWrite = "rtl-sta: probe-ddv-write phase=visit a=old b=ok upper_a=set upper_b=zero";
+        Check(Supervisor.RtlProbeReadback(ddvWrite) && !Supervisor.RtlProbeReadback(ddvWrite.Replace("upper_a=set", "upper_a=16")) &&
+              !Supervisor.RtlProbeReadback(ddvWrite.Replace("visit", "home")), "DDV write reports contain only bounded status values");
         Check(new[] { 6, 44, 149 }.All(ch => Supervisor.RtlTestPlan(true, ch) == Supervisor.RtlTrial.SameChannel) &&
               Supervisor.RtlTestPlan(true, 36) == Supervisor.RtlTrial.Excursion &&
               new[] { 1, 40, 48, 100, 153, 165 }.All(ch => Supervisor.RtlTestPlan(true, ch) == Supervisor.RtlTrial.Unsupported) &&

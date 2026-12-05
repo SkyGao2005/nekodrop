@@ -49,6 +49,33 @@ uint32_t probe_read_dav(Device &device, uint8_t path, uint8_t address) {
 }
 
 enum class RfChannel { Ok, Parked, Io, Channel, Band, Width };
+bool probe_invalid_rf(uint32_t value) { return !value || value >= 0xfffffu; }
+
+const char *probe_ddv_byte(uint32_t value, char (&text)[4]) {
+  if (probe_invalid_rf(value)) return "io";
+  std::snprintf(text, sizeof(text), "%u", unsigned(value & 0xffu));
+  return text;
+}
+
+// Capture in the muted interval, print after the return attempt. Waiting for a
+// log pipe must not delay LCK, close the TX gate late, or lengthen the visit.
+struct ProbeDdvLog {
+  struct Sample { const char *phase, *stage; uint32_t a, b; };
+  Sample samples[6]; // home + two samples per leg + optional failed return recheck
+  unsigned count = 0;
+  void record(const char *phase, const char *stage, uint32_t a, uint32_t b) {
+    if (count < sizeof(samples) / sizeof(samples[0])) samples[count++] = {phase, stage, a, b};
+  }
+  ~ProbeDdvLog() {
+    for (unsigned i = 0; i < count; ++i) {
+      const auto &s = samples[i];
+      char a[4], b[4];
+      std::fprintf(stderr, "rtl-sta: probe-ddv phase=%s stage=%s a=%s b=%s\n",
+                   s.phase, s.stage, probe_ddv_byte(s.a, a), probe_ddv_byte(s.b, b));
+    }
+  }
+};
+
 const char *probe_field(RfChannel result) {
   switch (result) {
   case RfChannel::Ok: return "ok";
@@ -60,7 +87,7 @@ const char *probe_field(RfChannel result) {
   }
 }
 RfChannel probe_channel(uint32_t value, uint8_t channel, bool allow_parked = false) {
-  if (!value || value >= 0xfffffu) return RfChannel::Io;
+  if (probe_invalid_rf(value)) return RfChannel::Io;
   // Observed path B on this C852, channel field and band bits clear, with the
   // vendor's fixed bit 12 and 20-MHz BW bits. No unrelated RF values qualify.
   if (allow_parked && value == 0x01c00u) return RfChannel::Parked;
@@ -120,6 +147,7 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
   // non-DBCC mode halrf_lck_8852c drives and polls the shared RF synthesizer
   // on A. Some C852 boards report B's analog RF18 with a zero channel here.
   bool baseline_parked = false;
+  ProbeDdvLog ddv;
   auto tuned = [&](uint8_t ch, const char *phase, bool baseline, bool report) {
     const uint32_t port = _device.rtw_read32(reg::R_AX_PORT_CFG_P0);
     constexpr uint32_t infra = uint32_t(reg::MAC_AX_NET_TYPE_INFRA) << reg::B_AX_NET_TYPE_P0_SH;
@@ -129,18 +157,22 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
     if (dbcc == 0xffffffff || (dbcc & 1u)) return probe_context("dbcc");
     const auto a = probe_channel(probe_read_dav(_device, 0, 0x18), ch);
     const auto b = probe_channel(probe_read_dav(_device, 1, 0x18), ch, true);
-    const auto da = probe_channel(kestrel_halrf_read_rf(_halrf_ctx, 0, 0x10018), ch);
-    const auto db = probe_channel(kestrel_halrf_read_rf(_halrf_ctx, 1, 0x10018), ch);
+    const uint32_t word_a = kestrel_halrf_read_rf(_halrf_ctx, 0, 0x10018);
+    const uint32_t word_b = kestrel_halrf_read_rf(_halrf_ctx, 1, 0x10018);
+    const auto da = probe_channel(word_a, ch);
+    const auto db = probe_channel(word_b, ch);
     const uint32_t lck = probe_read_dav(_device, 0, 0xb7);
     const bool lock_io = lck >= 0xfffffu;
     const bool busy = (lck & (1u << 8)) != 0;
     if (baseline) baseline_parked = b == RfChannel::Parked;
     const bool correct = a == RfChannel::Ok && da == RfChannel::Ok && db == RfChannel::Ok &&
         b == (baseline_parked ? RfChannel::Parked : RfChannel::Ok) && !lock_io && !busy;
-    if (report || !correct)
+    if (report || !correct) {
+      ddv.record(phase, "final", word_a, word_b);
       std::fprintf(stderr, "rtl-sta: probe-rf phase=%s a=%s b=%s da=%s db=%s lock=%s\n",
                    phase, probe_field(a), probe_field(b), probe_field(da), probe_field(db),
                    lock_io ? "io" : busy ? "busy" : "ok");
+    }
     // halbb_ctrl_ch_8852c programs PHY0's center frequency and SCO
     // compensation separately from the analog and digital RF channel registers.
     const uint32_t center = _device.rtw_read32_wide(0x14e30);
@@ -167,8 +199,13 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
       // sequence while CMAC TX is muted. No calibrations that emit RF tones.
       kestrel_halbb_ctrl_bw_ch(_halbb_ctx, ch, ch, CHANNEL_WIDTH_20, _cur_band_type);
       set_txpwr_dbm(static_cast<int16_t>(_txpwr_dbm_q2 + _txpwr_offset_qdb));
-      vnd_rf_tune(_cur_band_type, ch, CHANNEL_WIDTH_20, /*diag=*/false);
-      return tuned(ch, phase, false, true);
+      const bool ddv_written = probe_program_rf_channel(ch);
+      const uint32_t word_a = kestrel_halrf_read_rf(_halrf_ctx, 0, 0x10018);
+      const uint32_t word_b = kestrel_halrf_read_rf(_halrf_ctx, 1, 0x10018);
+      ddv.record(phase, "pre-lck", word_a, word_b);
+      kestrel_halrf_lck(_halrf_ctx);
+      const bool channel_verified = tuned(ch, phase, false, true);
+      return ddv_written && channel_verified;
     } catch (...) {
       return false;
     }

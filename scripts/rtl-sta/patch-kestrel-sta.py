@@ -122,6 +122,26 @@ replace("kestrel/HalKestrel.h", "  uint8_t _cur_primary = 0;", """  bool _awdl_p
 replace("kestrel/HalKestrel.cpp", "void HalKestrel::set_channel_mac(unsigned width_mhz)",
         '#include "kestrel_awdl_hal.inc"\n\nvoid HalKestrel::set_channel_mac(unsigned width_mhz)')
 replace("kestrel/HalKestrel.cpp", "#include <chrono>", "#include <chrono>\n#include <cstdio>")
+replace("kestrel/HalKestrel.cpp", '#include "HalKestrel.h"', '#include "HalKestrel.h"\n#include "rtl_probe_ddv.h"')
+replace("kestrel/HalKestrel.h", "  void rf_write(uint8_t path, uint8_t rf_addr, uint32_t val);",
+        "  bool probe_program_rf_channel(uint8_t channel);\n  void rf_write(uint8_t path, uint8_t rf_addr, uint32_t val);")
+rf_write = "void HalKestrel::rf_write(uint8_t path, uint8_t rf_addr, uint32_t val) {"
+replace("kestrel/HalKestrel.cpp", rf_write, """bool HalKestrel::probe_program_rf_channel(uint8_t channel) {
+  rtl_probe::DdvWrites writes(this);
+  kestrel_halrf_ctl_band_ch_bw(_halrf_ctx, _cur_band_type, channel, CHANNEL_WIDTH_20);
+  std::fprintf(stderr, "rtl-sta: probe-ddv-write phase=%s a=%s b=%s upper_a=%s upper_b=%s\\n",
+               channel == 149 ? "visit" : "return", writes.status(0), writes.status(1),
+               writes.upper(0), writes.upper(1));
+  return writes.confirmed();
+}
+
+""" + rf_write + """
+  if (rf_addr == 0x18 && path <= 1) {
+    if (auto *probe = rtl_probe::DdvWrites::for_device(this)) {
+      probe->write(_device, path, val, [] { delay_us(1); });
+      return;
+    }
+  }""")
 replace("kestrel/RtlKestrelDevice.cpp", "#include <chrono>", "#include <chrono>\n#include <cstdio>")
 replace("kestrel/RtlKestrelDevice.cpp", "void RtlKestrelDevice::SetCcaMode(bool disabled)",
         '#include "kestrel_awdl_device.inc"\n\nvoid RtlKestrelDevice::SetCcaMode(bool disabled)')
@@ -160,7 +180,7 @@ replace("kestrel/RtlKestrelDevice.cpp", "  if (use_data_q)\n    ep = _tx_data_q;
 for path, text in staged.items():
     if path.read_text(encoding="utf-8") != text:
         path.write_text(text, encoding="utf-8")
-for name in ("kestrel_awdl_hal.inc", "kestrel_awdl_device.inc"):
+for name in ("kestrel_awdl_hal.inc", "kestrel_awdl_device.inc", "rtl_probe_ddv.h"):
     data = Path(__file__).with_name(name).read_bytes()
     dest = src / "kestrel" / name
     if not dest.exists() or dest.read_bytes() != data:

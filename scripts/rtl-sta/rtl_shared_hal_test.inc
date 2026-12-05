@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Exercise the production port/retune code with synthetic RF paths and MMIO.
+#include <string_view>
+
 namespace shared_hal_test {
 namespace reg = kestrel::reg;
 enum class ChipVariant { C8852C };
@@ -13,6 +15,8 @@ struct Registers {
   uint8_t fail_digital_channel = 0;
   uint8_t bb_channel = 36, fail_bb_channel = 0, bb_request = 0;
   bool both_mirrors_stale = false;
+  bool before_lck = false, revert_b_on_lck = false;
+  unsigned pre_lck_reads = 0, lck_calls = 0;
   unsigned writes = 0;
   uint32_t rtw_read32_wide(uint32_t address) {
     if (address == 0x14970) return dbcc ? 1u : 0u;
@@ -81,8 +85,19 @@ void kestrel_halbb_ctrl_bw_ch(Registers *dev, uint8_t primary, uint8_t center, u
 }
 uint32_t kestrel_halrf_read_rf(Registers *rf, uint8_t path, uint32_t address) {
   check(path <= 1 && address == 0x10018, "verify both digital channel mirrors");
+  if (rf->before_lck)
+    check(rf->pre_lck_reads++ == path, "read each digital path once before LCK");
   if ((rf->both_mirrors_stale || path == 1) && rf->fail_digital_channel == rf->channel) return rf->digital_b;
   return 0x11d00u | rf->channel;
+}
+void kestrel_halrf_lck(Registers *rf) {
+  check(rf->before_lck && rf->pre_lck_reads == 2, "measure both programmed channels before LCK");
+  rf->before_lck = false;
+  ++rf->lck_calls;
+  if (rf->revert_b_on_lck && rf->channel == 149) {
+    rf->digital_b = 0x11d24;
+    rf->fail_digital_channel = 149;
+  }
 }
 struct HalKestrel {
   Registers _device;
@@ -94,6 +109,7 @@ struct HalKestrel {
   uint32_t _awdl_port_saved = 0;
   int16_t _txpwr_dbm_q2 = 40, _txpwr_offset_qdb = -2;
   uint8_t _cur_primary = 36, _cur_center = 36, _cur_band_type = 1, _cur_width_mhz = 20, fail_tune = 0;
+  uint8_t fail_ddv_write = 0;
   std::vector<uint8_t> tunes;
   bool port_has_net_type(uint8_t type) { return type == reg::MAC_AX_NET_TYPE_INFRA; }
   bool register_sta_role(uint8_t id, uint8_t band, uint8_t port) {
@@ -102,9 +118,11 @@ struct HalKestrel {
   void set_txpwr_dbm(int16_t value) {
     check(!(_device.cmac & (1u << 29)) && value == 38, "preserve session power with CMAC TX muted");
   }
-  void vnd_rf_tune(uint8_t band, uint8_t channel, ChannelWidth_t width, bool diag) {
-    check(!(_device.cmac & (1u << 29)) && _device.bb_request == channel && band == 1 &&
-          width == CHANNEL_WIDTH_20 && !diag, "C852 baseband configuration precedes the final RF tune on each leg");
+  bool probe_program_rf_channel(uint8_t channel) {
+    check(!(_device.cmac & (1u << 29)) && _device.bb_request == channel && _cur_band_type == 1,
+          "C852 baseband configuration precedes the RF tune on each leg");
+    _device.before_lck = true;
+    _device.pre_lck_reads = 0;
     _device.bb_request = 0;
     tunes.push_back(channel);
     if (channel != fail_tune) _device.channel = channel;
@@ -112,6 +130,7 @@ struct HalKestrel {
       _device.digital_b = 0x11d95;
       _device.fail_digital_channel = 36;
     }
+    return channel != fail_ddv_write;
   }
   bool arm_secondary_awdl(const uint8_t own_addr[6]);
   bool clear_secondary_awdl();
@@ -153,6 +172,23 @@ void run() {
   parked._device.parked_b = true;
   check(probe(parked) && !unsafe && dwell >= 20000 && parked._device.cmac == reg::CMAC_FUNC_EN_BITS,
         "verified non-DBCC shared synth still requires both digital channels");
+  char byte[4];
+  auto ddv_byte = [&](uint32_t word) { return std::string_view(probe_ddv_byte(word, byte)); };
+  check(ddv_byte(0) == "io" && ddv_byte(0xfffff) == "io" && ddv_byte(0xffffffff) == "io" &&
+        ddv_byte(0x01c00) == "0" && ddv_byte(0x11d24) == "36" && ddv_byte(0x11d95) == "149" &&
+        ddv_byte(0x11dff) == "255", "report an observed channel byte separately from an invalid register word");
+  HalKestrel lost_after_lck;
+  lost_after_lck._device.revert_b_on_lck = true;
+  check(!probe(lost_after_lck) && !unsafe && dwell == 0 && lost_after_lck._device.lck_calls == 2,
+        "a correct pre-LCK sample cannot override the final physical gate");
+  for (uint8_t unconfirmed : {149, 36}) {
+    HalKestrel write_failed;
+    write_failed.fail_ddv_write = unconfirmed;
+    check(!probe(write_failed) && unsafe == (unconfirmed == 36) &&
+          (unconfirmed == 36 || dwell == 0) && write_failed._device.lck_calls == 2 &&
+          bool(write_failed._device.cmac & (1u << 29)) == !unsafe,
+          "a failed DDV write acknowledgment cannot be hidden by matching final channel fields");
+  }
   parked._device.dbcc = true;
   parked.tunes.clear();
   check(!probe(parked) && parked.tunes.empty(), "DBCC cannot use parked B");

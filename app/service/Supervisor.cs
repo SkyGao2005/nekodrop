@@ -137,6 +137,7 @@ public sealed partial class Supervisor : IDisposable
                 ["rtlStationTestProtocol"] = 1,
                 ["rtlCoexTestProtocol"] = 1,
                 ["rtlCoexTestRevision"] = 2,
+                ["rtlCoexDdvReadback"] = true,
                 ["rtlCoexTest"] = _coexTest != null,
                 ["rtlWifiAvailable"] = _rtlWifiAvailable,
                 ["rtlWifiState"] = _rtlWifiState,

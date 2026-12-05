@@ -94,7 +94,7 @@ public static class RtlStationPipeOwner {
     } while ($state.event -ne 'state' -and [DateTime]::UtcNow -lt $helloDeadline)
     if ($state.event -ne 'state') { throw 'service_unavailable' }
     if ($Coex) {
-        if ($state.rtlCoexTestProtocol -ne 1 -or $state.rtlCoexTestRevision -ne 2) { throw 'install_test_build' }
+        if ($state.rtlCoexTestProtocol -ne 1 -or $state.rtlCoexTestRevision -ne 2 -or $state.rtlCoexDdvReadback -ne $true) { throw 'install_test_build' }
         $zoneMonitor = @{ clock = [Diagnostics.Stopwatch]::StartNew(); last = $null }
         Write-RtlTimeZoneSample $zoneMonitor 'before-request'
         $writer.WriteLine('{"do":"rtl-coex-test"}')

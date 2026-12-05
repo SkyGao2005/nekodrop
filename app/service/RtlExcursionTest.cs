@@ -115,8 +115,15 @@ public sealed partial class Supervisor
     internal static bool RtlProbeReadback(string line) =>
         line.Length <= 140 && ProbeReadbackLog.IsMatch(line);
 
+    // RF channel registers have an eight-bit channel field. "io" denotes
+    // a failed read even though zero is a possible decoded field.
+    const string DdvValue = @"(?:io|25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
+    const string DdvWrite = @"(?:ok|missing|io|old|other)";
     static readonly System.Text.RegularExpressions.Regex ProbeReadbackLog = new(
         @"\Artl-sta: (?:probe-context=(?:device|awdl|channels|band|width|port|halrf|dbcc|baseband)|" +
+        @"probe-ddv (?:phase=home stage=final|phase=(?:visit|return) stage=(?:pre-lck|final)) a=" + DdvValue + " b=" + DdvValue + "|" +
+        @"probe-ddv-write phase=(?:visit|return) a=" + DdvWrite + " b=" + DdvWrite +
+        @" upper_a=(?:set|zero|unknown) upper_b=(?:set|zero|unknown)|" +
         @"probe-rf phase=(?:home|visit|return) a=(?:ok|io|channel|band|width) b=(?:ok|parked|io|channel|band|width) " +
         @"da=(?:ok|io|channel|band|width) db=(?:ok|io|channel|band|width) lock=(?:ok|io|busy))\z");
 
