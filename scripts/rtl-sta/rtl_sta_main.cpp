@@ -106,17 +106,21 @@ struct Received {
 // WifiStation and RtlStaDevice (including the software CCMP counters).
 class Receiver {
   IRadio &_radio;
+  const StaConfig &_cfg;
   std::mutex _mutex;
   std::deque<Received> _received;
   std::thread _thread;
 public:
   std::atomic<bool> done{false};
-  explicit Receiver(IRadio &radio) : _radio(radio) {}
+  Receiver(IRadio &radio, const StaConfig &cfg) : _radio(radio), _cfg(cfg) {}
   void start() {
     _thread = std::thread([this] {
       try {
         _radio.StartRxLoop([this](const Packet &packet) {
           if (packet.RxAtrib.crc_err || packet.Data.size() < 24 || packet.Data.size() > 12000) return;
+          const auto *f = packet.Data.data();
+          if (std::memcmp(f + 10, _cfg.bssid, 6) != 0 ||
+              (!(f[4] & 1) && std::memcmp(f + 4, _cfg.mac, 6) != 0)) return;
           std::lock_guard lock(_mutex);
           if (_received.size() < 256)
             _received.push_back({{packet.Data.begin(), packet.Data.end()}, packet.RxAtrib.fcs_present,
@@ -176,7 +180,7 @@ void station_message(const std::string &s) {
 }
 
 int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg) {
-  Receiver rx(radio);
+  Receiver rx(radio, cfg);
   rx.start();
   RtlStaDevice dev(radio, cfg.channel);
   WifiStation station(dev, station_message);
@@ -251,7 +255,9 @@ int run_rtl_sta() {
     if (!card) return fail("error=proxy-open");
     if (card->pci_vendor_id() != 0x10ec || card->pci_device_id() != 0xc852) return fail("error=wrong-card");
     WiFiDriver driver(logger);
-    auto radio = driver.CreateRadioPcie(std::move(card), devourer::DeviceConfig{});
+    devourer::DeviceConfig config;
+    config.tx.retry_limit = 7; // Wait for unicast ACKs with the normal short retry limit.
+    auto radio = driver.CreateRadioPcie(std::move(card), config);
     if (!radio) return fail("error=radio-create");
     radio->InitWrite(SelectedChannel{cfg.channel, 0, CHANNEL_WIDTH_20, 0});
     int result = pipe.stopping() ? 0 : serve(*radio, pipe, cfg);
