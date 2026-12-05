@@ -89,7 +89,7 @@ public sealed class ControlPipe(Supervisor sup)
                             var test = Task.Run(() => sup.TestRtlStation(stop.Token));
                             // This one-shot command owns its connection; EOF (or a cancel line)
                             // interrupts the test and the supervisor hands Windows the card back.
-                            var closed = reader.ReadLineAsync(stop.Token).AsTask();
+                            Task closed = reader.ReadLineAsync(stop.Token).AsTask();
                             await Task.WhenAny(test, closed);
                             stop.Cancel();
                             result = await test;
