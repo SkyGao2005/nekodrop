@@ -30,7 +30,7 @@ public sealed partial class Supervisor
             else if (line == "rtl-sta: state=connected") Interlocked.Exchange(ref connected, 1);
             else if (line != "rtl-sta: excursion=done" && line != "rtl-sta: stopped")
             {
-                if (RtlExcursionTiming(line) || line is "rtl-sta: probe-check=home-readback" or
+                if (RtlExcursionTiming(line) || RtlProbeReadback(line) || line is "rtl-sta: probe-check=home-readback" or
                     "rtl-sta: probe-check=tx-gate" or "rtl-sta: probe-check=visit-readback" or
                     "rtl-sta: probe-check=return-readback" or "rtl-sta: probe-check=tx-restore") Say(line);
                 return;
@@ -71,9 +71,15 @@ public sealed partial class Supervisor
                 if (Volatile.Read(ref failure) != null || child.HasExited) return $"probe_radio_failed round={round}";
                 phase = $"excursion round={round}";
                 Say($"rtl-coex: excursion round={round} home=36 visit=149");
-                await child.StandardInput.WriteLineAsync("probe".AsMemory(), token);
-                await child.StandardInput.FlushAsync(token);
-                if (!await Expect("rtl-sta: excursion=done")) return $"probe_radio_failed round={round}";
+                async Task<bool> Trip()
+                {
+                    await child.StandardInput.WriteLineAsync("probe".AsMemory(), token);
+                    await child.StandardInput.FlushAsync(token);
+                    return await Expect("rtl-sta: excursion=done");
+                }
+                bool returned = await RtlGatewayTiming.AroundAsync(baseline, Trip,
+                    text => Say($"rtl-coex: gateway-timing round={round} {text}"), token);
+                if (!returned) return $"probe_radio_failed round={round}";
                 phase = $"returned round={round}";
                 var after = await RtlStationNetworkCheck.MeasureAsync(tapId, token, downloadSample: true);
                 Say($"rtl-coex: network phase=returned round={round} {after}");
@@ -105,6 +111,14 @@ public sealed partial class Supervisor
             return $"probe_failed {Volatile.Read(ref failure) ?? "radio_exited"} last={result}";
         return result;
     }
+
+    internal static bool RtlProbeReadback(string line) =>
+        line.Length <= 140 && ProbeReadbackLog.IsMatch(line);
+
+    static readonly System.Text.RegularExpressions.Regex ProbeReadbackLog = new(
+        @"\Artl-sta: (?:probe-context=(?:device|awdl|channels|band|width|port|halrf|dbcc)|" +
+        @"probe-rf phase=(?:home|visit|return) a=(?:ok|io|channel|band|width) b=(?:ok|parked|io|channel|band|width) " +
+        @"da=(?:ok|io|channel|band|width) db=(?:ok|io|channel|band|width) lock=(?:ok|io|busy))\z");
 
     internal static bool RtlExcursionTiming(string line)
     {

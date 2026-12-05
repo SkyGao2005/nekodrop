@@ -91,6 +91,21 @@ void test_probe(StaParams p, const uint8_t tk[16]) {
   p.channel = radio.channel = 36;
   RtlStaDevice dev(radio, 36);
   check(!dev.excursion(149, round), "requires an association");
+  {
+    Radio moving;
+    moving.channel = 36;
+    RtlStaDevice station(moving, 36);
+    associate(station);
+    station.note_ap_channel_change();
+    auto up = frame(false);
+    up[1] |= 0x40;
+    check(!station.excursion(149, round) && moving.probes == 0 &&
+          !station.arm_awdl(awdl_own.data(), awdl_bssid.data()) && moving.awdl_arms == 0 &&
+          station.sta_transmit(up.data(), up.size(), {}, true) < 0 && moving.last_tx.empty(),
+          "AP channel change stops station TX, AWDL arm and pending trips");
+    station.sta_leave();
+    check(!station.restore_failed() && moving.clears == 1, "card can still be given back");
+  }
   associate(dev);
   check(!dev.excursion(44, round) && !dev.excursion(36, round) && radio.probes == 0, "only visit channel 149");
   for (unsigned i = 1; i <= 3; ++i) {
@@ -184,6 +199,15 @@ int main() {
   }
   check(sent_pn() == 3 && dev.disarm_awdl() && !dev.send_awdl(wire.data(), wire.size()) && radio.awdl_clears == 1,
         "AWDL leaves WPA PN intact and teardown stops its TX");
+  {
+    Radio joined;
+    RtlStaDevice station(joined, 44);
+    check(station.sta_join(p) && station.sta_associated(7, 1) && station.sta_set_key(false, 0, tk) &&
+          station.arm_awdl(awdl_own.data(), awdl_bssid.data()), "second role active before CSA");
+    station.note_ap_channel_change();
+    check(!station.send_awdl(wire.data(), wire.size()) && joined.awdl_tx.empty() &&
+          station.disarm_awdl() && joined.awdl_clears == 1, "AP move stops active AWDL TX and permits teardown");
+  }
   test_probe(p, tk);
   shared_hal_test::run();
 

@@ -122,6 +122,7 @@ replace("kestrel/HalKestrel.h", "  uint8_t _cur_primary = 0;", """  bool _awdl_p
 replace("kestrel/HalKestrel.cpp", "void HalKestrel::set_channel_mac(unsigned width_mhz)",
         '#include "kestrel_awdl_hal.inc"\n\nvoid HalKestrel::set_channel_mac(unsigned width_mhz)')
 replace("kestrel/HalKestrel.cpp", "#include <chrono>", "#include <chrono>\n#include <cstdio>")
+replace("kestrel/RtlKestrelDevice.cpp", "#include <chrono>", "#include <chrono>\n#include <cstdio>")
 replace("kestrel/RtlKestrelDevice.cpp", "void RtlKestrelDevice::SetCcaMode(bool disabled)",
         '#include "kestrel_awdl_device.inc"\n\nvoid RtlKestrelDevice::SetCcaMode(bool disabled)')
 replace("kestrel/KestrelFw.cpp", "put_le32(c + 8, 0x1u /* VALID BIT(0) */",

@@ -17,6 +17,7 @@ internal static class RtlStationNetworkCheck
     internal sealed record Sample(int Index, string Media, string Dhcp, string Gateway,
                                   string Dns, string Https, int Bytes, bool BodyComplete)
     {
+        internal (IPAddress Source, IPAddress Router)? GatewayRoute { get; init; }
         public bool Downloaded => Index > 0 && Media == "up" && Dhcp == "lease" &&
             Dns == "ok" && int.TryParse(Https, out int status) && status is >= 200 and < 300 &&
             BodyComplete && Bytes > 0;
@@ -35,6 +36,7 @@ internal static class RtlStationNetworkCheck
         string media = "missing", dhcp = "unknown", gateway = "not-run", dns = "not-run", https = "not-run";
         int index = 0, bytes = downloadSample ? 0 : -1;
         bool complete = false;
+        (IPAddress Source, IPAddress Router)? route = null;
         try
         {
             while (wait.Elapsed < TimeSpan.FromSeconds(20))
@@ -55,6 +57,7 @@ internal static class RtlStationNetworkCheck
                     if (index > 0 && source is not null && router is not null)
                     {
                         gateway = Icmp.Ping(source.Address, router.Address, 900) ? "reply" : "no-reply";
+                        if (gateway == "reply") route = (source.Address, router.Address);
                         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                         deadline.CancelAfter(TimeSpan.FromSeconds(9));
                         dns = "lookup-failed";
@@ -95,7 +98,7 @@ internal static class RtlStationNetworkCheck
         {
             // Report the last completed stage. IPs and resolver error strings stay local.
         }
-        return new(index, media, dhcp, gateway, dns, https, bytes, complete);
+        return new(index, media, dhcp, gateway, dns, https, bytes, complete) { GatewayRoute = route };
     }
 
     static async ValueTask<Stream> Connect(int index, IPAddress source, IPAddress[] peers, CancellationToken token)

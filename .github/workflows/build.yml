@@ -63,6 +63,7 @@ jobs:
           $file = (Resolve-Path 'scripts/test-rtl-station.ps1').Path
           [void][System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
           if ($errors.Count) { throw ($errors.Message -join [Environment]::NewLine) }
+          & .\scripts\test-rtl-timezone.ps1
       - name: Rust (Apple ID sign-in)
         shell: pwsh
         run: |

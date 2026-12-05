@@ -9,6 +9,13 @@ static class ModeTransitionSelfTest
         void Check(bool ok, string why) { if (!ok) failures.Add("mode transition: " + why); }
 
         Check(RtlStationNetworkCheck.SelfTest(), "RTL station scoped DNS reads only IPv4 answers");
+        Check(RtlGatewayTiming.ReplyGaps([12, 45, 72, 184, 218], 80, 160) == (33L, 112L) &&
+              RtlGatewayTiming.ReplyGaps([12, 45, 72], 80, 160).Across is null &&
+              RtlGatewayTiming.ReplyGaps([112, 184, 218], 80, 160).Across is null,
+              "gateway reply gaps require echoes on both sides of the radio trip");
+        const string physical = "rtl-sta: probe-rf phase=home a=ok b=parked da=ok db=ok lock=ok";
+        Check(Supervisor.RtlProbeReadback(physical) && Supervisor.RtlProbeReadback("rtl-sta: probe-context=dbcc") &&
+              !Supervisor.RtlProbeReadback(physical + " unknown=1"), "only bounded radio readback statuses are reported");
         Check(new[] { 6, 44, 149 }.All(ch => Supervisor.RtlTestPlan(true, ch) == Supervisor.RtlTrial.SameChannel) &&
               Supervisor.RtlTestPlan(true, 36) == Supervisor.RtlTrial.Excursion &&
               new[] { 1, 40, 48, 100, 153, 165 }.All(ch => Supervisor.RtlTestPlan(true, ch) == Supervisor.RtlTrial.Unsupported) &&

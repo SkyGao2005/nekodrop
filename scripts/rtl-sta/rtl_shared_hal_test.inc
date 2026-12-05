@@ -7,8 +7,33 @@ struct Registers {
   uint32_t port1 = reg::B_AX_BCNTX_EN_P0, cmac = reg::CMAC_FUNC_EN_BITS;
   uint8_t channel = 36;
   bool refuse_mute = false, refuse_restore = false;
+  bool parked_b = false, park_only_on_visit = false, dbcc = false, busy_lock = false, port_enabled = true;
+  bool si_busy = false, si_no_echo = false, si_not_done = false, si_bus_error = false;
+  uint32_t command = 0, digital_b = 0;
+  uint8_t fail_digital_channel = 0;
   unsigned writes = 0;
+  uint32_t rtw_read32_wide(uint32_t address) {
+    if (address == 0x14970) return dbcc ? 1u : 0u;
+    if (address == 0x10378) return command;
+    check(address == 0x1174c, "only the documented C852 SI and DBCC registers are read");
+    if (si_bus_error) return 0xffffffff;
+    if (si_busy) return 1u << 24;
+    if (si_not_done) return 0;
+    const uint8_t reg_addr = uint8_t(command & 0xff);
+    const uint8_t path = uint8_t(command >> 8);
+    const bool parked = parked_b || (channel == 149 && park_only_on_visit);
+    const uint32_t data = reg_addr == 0xb7 ? (busy_lock ? 1u << 8 : 0u) :
+                          path == 1 && parked ? 0x01c00u : 0x11d00u | channel;
+    return (1u << 26) | data;
+  }
+  void rtw_write32_wide(uint32_t address, uint32_t value) {
+    check(address == 0x10378, "only the SI read request is posted in the probe verifier");
+    if (!si_no_echo) command = value;
+  }
   uint32_t rtw_read32(uint16_t address) {
+    if (address == reg::R_AX_PORT_CFG_P0)
+      return (uint32_t(reg::MAC_AX_NET_TYPE_INFRA) << reg::B_AX_NET_TYPE_P0_SH) |
+             (port_enabled ? reg::B_AX_PORT_FUNC_EN_P0 : 0);
     check(address == 0xc440 || address == reg::R_AX_CMAC_FUNC_EN, "only the secondary port and TX gate are writable");
     return address == 0xc440 ? port1 : cmac;
   }
@@ -41,18 +66,20 @@ struct Firmware {
     return true;
   }
 };
-uint32_t kestrel_halrf_read_rf(Registers *rf, uint8_t path, uint8_t address) {
-  check(path <= 1, "physical RF path");
-  return address == 0x18 ? 0x10d00u | rf->channel : 0;
+void delay_us(uint32_t) {}
+uint32_t kestrel_halrf_read_rf(Registers *rf, uint8_t path, uint32_t address) {
+  check(path <= 1 && address == 0x10018, "verify both digital channel mirrors");
+  if (path == 1 && rf->fail_digital_channel == rf->channel) return rf->digital_b;
+  return 0x11d00u | rf->channel;
 }
 struct HalKestrel {
   Registers _device;
   Firmware _fw;
   Registers *_halrf_ctx = &_device;
   ChipVariant _variant = ChipVariant::C8852C;
-  bool _pcie = true, _awdl_port_owned = false;
+  bool _pcie = true, _awdl_port_owned = false, corrupt_return_mirror = false;
   uint32_t _awdl_port_saved = 0;
-  uint8_t _cur_band_type = 1, _cur_width_mhz = 20, fail_tune = 0;
+  uint8_t _cur_primary = 36, _cur_center = 36, _cur_band_type = 1, _cur_width_mhz = 20, fail_tune = 0;
   std::vector<uint8_t> tunes;
   bool port_has_net_type(uint8_t type) { return type == reg::MAC_AX_NET_TYPE_INFRA; }
   bool register_sta_role(uint8_t id, uint8_t band, uint8_t port) {
@@ -62,6 +89,10 @@ struct HalKestrel {
     check(!(_device.cmac & (1u << 29)), "retune with hardware TX muted");
     tunes.push_back(channel);
     if (channel != fail_tune) _device.channel = channel;
+    if (channel == 36 && corrupt_return_mirror) {
+      _device.digital_b = 0x11d95;
+      _device.fail_digital_channel = 36;
+    }
   }
   bool arm_secondary_awdl(const uint8_t own_addr[6]);
   bool clear_secondary_awdl();
@@ -99,6 +130,40 @@ void run() {
   const auto prior = normal._device.cmac;
   check(probe(normal) && !unsafe && dwell >= 20000 && normal.tunes == std::vector<uint8_t>({149, 36}) &&
         normal._device.cmac == prior && normal._device.channel == 36, "physical round preserves CMAC state");
+  HalKestrel parked;
+  parked._device.parked_b = true;
+  check(probe(parked) && !unsafe && dwell >= 20000 && parked._device.cmac == reg::CMAC_FUNC_EN_BITS,
+        "verified non-DBCC shared synth still requires both digital channels");
+  parked._device.dbcc = true;
+  parked.tunes.clear();
+  check(!probe(parked) && parked.tunes.empty(), "DBCC cannot use parked B");
+  parked._device.dbcc = false;
+  parked._device.port_enabled = false;
+  check(!probe(parked) && parked.tunes.empty(), "configured but disabled infrastructure port is refused");
+  HalKestrel changed;
+  changed._device.park_only_on_visit = true;
+  check(!probe(changed) && !unsafe && dwell == 0, "active analog B may not disappear on visit");
+  HalKestrel wrong_digital;
+  wrong_digital._device.parked_b = true;
+  wrong_digital._device.fail_digital_channel = 149;
+  wrong_digital._device.digital_b = 0x11d24;
+  check(!probe(wrong_digital) && !unsafe && dwell == 0, "stale digital B prevents dwell and permits verified return");
+  HalKestrel bad_return;
+  bad_return._device.parked_b = true;
+  bad_return.corrupt_return_mirror = true;
+  check(!probe(bad_return) && unsafe && bad_return._device.channel == 36 && !(bad_return._device.cmac & (1u << 29)),
+        "an unconfirmed digital B alone keeps TX gated even after the shared synthesizer locks at home");
+  for (auto fault : {&Registers::si_busy, &Registers::si_no_echo, &Registers::si_not_done,
+                     &Registers::si_bus_error, &Registers::busy_lock}) {
+    HalKestrel unreadable;
+    unreadable._device.*fault = true;
+    check(!probe(unreadable) && unreadable.tunes.empty() && unreadable._device.writes == 0,
+          "unconfirmed SI transaction or busy shared lock is not used to unmute or leave");
+  }
+  check(probe_channel(0x1152a, 42) == RfChannel::Width && probe_channel(0x01c24, 36) == RfChannel::Band &&
+        probe_channel(0x11d95, 36) == RfChannel::Channel && probe_channel(0, 36, true) == RfChannel::Io &&
+        probe_channel(0x01400, 36, true) == RfChannel::Channel,
+        "diagnose historical 80 MHz data, invalid band/channel, and the exact 20 MHz parked profile");
 
   HalKestrel failed;
   failed._device.refuse_mute = true;

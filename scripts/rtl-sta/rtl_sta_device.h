@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -17,6 +18,10 @@ class RtlStaDevice final : public StaDevice {
 public:
   RtlStaDevice(IRadio &radio, uint8_t channel);
   ~RtlStaDevice();
+
+  // Only this one-way notification crosses from the RX worker to the owner.
+  void note_ap_channel_change() { _ap_channel_change.store(true); }
+  bool ap_channel_change() const { return _ap_channel_change.load(); }
 
   bool sta_join(const StaParams &params) override;
   bool sta_associated(uint16_t aid, uint8_t dtim) override;
@@ -61,6 +66,7 @@ private:
   };
 
   IRadio &_radio;
+  std::atomic<bool> _ap_channel_change{false};
   const uint8_t _channel;
   StaParams _params{};
   bool _armed = false;

@@ -54,6 +54,7 @@ void RtlStaDevice::KeySlot::clear() {
 }
 
 bool RtlStaDevice::sta_join(const StaParams &p) {
+  if (ap_channel_change()) return false;
   sta_leave();
   if (_restore_failed) return false;
   const auto actual = _radio.GetSelectedChannel();
@@ -141,7 +142,7 @@ int RtlStaDevice::sta_transmit(const uint8_t *frame, size_t len, const TxRate &,
   }
   _tx.assign(_radiotap.begin(), _radiotap.end());
   _tx.insert(_tx.end(), frame, frame + len);
-  return _radio.send_packet(_tx.data(), _tx.size()) ? 0 : -1;
+  return !ap_channel_change() && _radio.send_packet(_tx.data(), _tx.size()) ? 0 : -1;
 }
 
 bool RtlStaDevice::receive(const uint8_t *f, size_t len, bool fcs_present, bool crc_error, int dbm, RxFrame &out) {
@@ -177,7 +178,7 @@ bool RtlStaDevice::receive(const uint8_t *f, size_t len, bool fcs_present, bool 
 }
 
 bool RtlStaDevice::arm_awdl(const uint8_t own[6], const uint8_t bssid[6]) {
-  if (!_armed || !_associated || !_pairwise.cipher.valid() || _restore_failed || _probe_attempts ||
+  if (ap_channel_change() || !_armed || !_associated || !_pairwise.cipher.valid() || _restore_failed || _probe_attempts ||
       !own || !bssid || !individual(own) || !equals(bssid, kAwdlBssid) ||
       equals(own, _params.addr) || equals(own, _params.bssid) || equals(own, bssid) ||
       equals(_params.bssid, bssid))
@@ -211,7 +212,7 @@ bool RtlStaDevice::send_awdl(const uint8_t *wire, size_t len) {
   // Both identities use the same fixed 20 MHz rate. OWL supplies an MPDU without FCS.
   _tx.assign(_radiotap.begin(), _radiotap.end());
   _tx.insert(_tx.end(), f, wire + len);
-  return _radio.SendConcurrentAwdl(_tx.data(), _tx.size());
+  return !ap_channel_change() && _radio.SendConcurrentAwdl(_tx.data(), _tx.size());
 }
 
 bool RtlStaDevice::disarm_awdl() {
@@ -224,7 +225,7 @@ bool RtlStaDevice::disarm_awdl() {
 
 bool RtlStaDevice::excursion(uint8_t target, Excursion &result) {
   result = {};
-  if (!_armed || !_associated || !_pairwise.cipher.valid() || _awdl_attempted || _restore_failed ||
+  if (ap_channel_change() || !_armed || !_associated || !_pairwise.cipher.valid() || _awdl_attempted || _restore_failed ||
       _probe_failed || _probe_attempts >= 3 || _channel != 36 || target != 149)
     return false;
   ++_probe_attempts;

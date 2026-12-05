@@ -11,6 +11,68 @@ constexpr uint32_t kCmacTxEnable = 1u << 29; // R_AX_CMAC_FUNC_EN, B_AX_CMAC_TXE
 constexpr uint32_t kCmacRxEnable = (1u << 30) | (1u << 28); // CMAC_EN and RXEN
 constexpr uint8_t kSecondaryId = 1;
 constexpr uint8_t kAwdlNetwork[6] = {0x00, 0x25, 0x00, 0xff, 0x94, 0x73};
+
+// The generic rf_read_dav returns the last data bits even when SI times out.
+// A return-to-channel decision requires a confirmed address echo and completion.
+// Use the RTL8852C vendor halbb_read_rf_reg_8852c_a transaction on the PCIe BB window.
+template <typename Device>
+uint32_t probe_read_dav(Device &device, uint8_t path, uint8_t address) {
+  constexpr uint32_t status_reg = 0x1174c, command_reg = 0x10378, invalid = 0xffffffff;
+  uint32_t status = 0;
+  for (unsigned i = 0; i < 500; ++i) {
+    status = device.rtw_read32_wide(status_reg);
+    if (status == invalid) return invalid;
+    if (!(status & (3u << 24))) break;
+    delay_us(1);
+  }
+  if (status & (3u << 24)) return invalid;
+  const uint32_t original = device.rtw_read32_wide(command_reg);
+  if (original == invalid) return invalid;
+  const uint32_t command = (uint32_t(path) << 8) | address;
+  const uint32_t request = (original & ~0x7ffu) | command;
+  bool posted = false;
+  for (unsigned i = 0; i < 500; ++i) {
+    device.rtw_write32_wide(command_reg, request);
+    delay_us(2);
+    const uint32_t echo = device.rtw_read32_wide(command_reg);
+    if (echo == invalid) return invalid;
+    if ((echo & 0x7ffu) == command) { posted = true; break; }
+  }
+  if (!posted) return invalid;
+  for (unsigned i = 0; i < 500; ++i) {
+    status = device.rtw_read32_wide(status_reg);
+    if (status == invalid) return invalid;
+    if ((status & (1u << 26)) && !(status & (3u << 24))) return status & 0xfffffu;
+    delay_us(5);
+  }
+  return invalid;
+}
+
+enum class RfChannel { Ok, Parked, Io, Channel, Band, Width };
+const char *probe_field(RfChannel result) {
+  switch (result) {
+  case RfChannel::Ok: return "ok";
+  case RfChannel::Parked: return "parked";
+  case RfChannel::Channel: return "channel";
+  case RfChannel::Band: return "band";
+  case RfChannel::Width: return "width";
+  default: return "io";
+  }
+}
+RfChannel probe_channel(uint32_t value, uint8_t channel, bool allow_parked = false) {
+  if (!value || value >= 0xfffffu) return RfChannel::Io;
+  // Observed path B on this C852, channel field and band bits clear, with the
+  // vendor's fixed bit 12 and 20-MHz BW bits. No unrelated RF values qualify.
+  if (allow_parked && value == 0x01c00u) return RfChannel::Parked;
+  if ((value & 0xffu) != channel) return RfChannel::Channel;
+  if ((value & 0x30300u) != 0x10100u) return RfChannel::Band;
+  if ((value & 0xc00u) != 0xc00u) return RfChannel::Width;
+  return RfChannel::Ok;
+}
+bool probe_context(const char *reason) {
+  std::fprintf(stderr, "rtl-sta: probe-context=%s\n", reason);
+  return false;
+}
 }
 
 bool HalKestrel::arm_secondary_awdl(const uint8_t own[6]) {
@@ -54,16 +116,32 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
   auto elapsed = [](Clock::time_point start) -> uint64_t {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
   };
-  // Like vnd_rf_tune's bring-up diagnostics, read the two physical RF paths.
-  // halrf_ctl_band_ch_bw_8852c programs RF18's channel, 5 GHz, and 20 MHz.
-  auto tuned = [&](uint8_t ch) {
-    constexpr uint32_t mask = 0x30fffu, five_ghz_20mhz = 0x10d00u;
-    for (uint8_t path = 0; path < 2; ++path) {
-      const uint32_t rf18 = kestrel_halrf_read_rf(_halrf_ctx, path, 0x18);
-      const uint32_t lock = kestrel_halrf_read_rf(_halrf_ctx, path, 0xb7);
-      if ((rf18 & mask) != (five_ghz_20mhz | ch) || (lock & (1u << 8))) return false;
-    }
-    return true;
+  // halrf_ctl_band_ch_bw_8852c writes two digital channel registers. In
+  // non-DBCC mode halrf_lck_8852c drives and polls the shared RF synthesizer
+  // on A. Some C852 boards report B's analog RF18 with a zero channel here.
+  bool baseline_parked = false;
+  auto tuned = [&](uint8_t ch, const char *phase, bool baseline, bool report) {
+    const uint32_t port = _device.rtw_read32(reg::R_AX_PORT_CFG_P0);
+    constexpr uint32_t infra = uint32_t(reg::MAC_AX_NET_TYPE_INFRA) << reg::B_AX_NET_TYPE_P0_SH;
+    if (port == 0xffffffff || (port & (kPortEnable | kPortTypeMask)) != (kPortEnable | infra))
+      return probe_context("port");
+    const uint32_t dbcc = _device.rtw_read32_wide(0x14970); // halbb_ctrl_dbcc_8852c, BB 0x4970[0]
+    if (dbcc == 0xffffffff || (dbcc & 1u)) return probe_context("dbcc");
+    const auto a = probe_channel(probe_read_dav(_device, 0, 0x18), ch);
+    const auto b = probe_channel(probe_read_dav(_device, 1, 0x18), ch, true);
+    const auto da = probe_channel(kestrel_halrf_read_rf(_halrf_ctx, 0, 0x10018), ch);
+    const auto db = probe_channel(kestrel_halrf_read_rf(_halrf_ctx, 1, 0x10018), ch);
+    const uint32_t lck = probe_read_dav(_device, 0, 0xb7);
+    const bool lock_io = lck >= 0xfffffu;
+    const bool busy = (lck & (1u << 8)) != 0;
+    if (baseline) baseline_parked = b == RfChannel::Parked;
+    const bool correct = a == RfChannel::Ok && da == RfChannel::Ok && db == RfChannel::Ok &&
+        b == (baseline_parked ? RfChannel::Parked : RfChannel::Ok) && !lock_io && !busy;
+    if (report || !correct)
+      std::fprintf(stderr, "rtl-sta: probe-rf phase=%s a=%s b=%s da=%s db=%s lock=%s\n",
+                   phase, probe_field(a), probe_field(b), probe_field(da), probe_field(db),
+                   lock_io ? "io" : busy ? "busy" : "ok");
+    return correct;
   };
   auto muted = [&] {
     const uint32_t state = _device.rtw_read32(reg::R_AX_CMAC_FUNC_EN);
@@ -73,19 +151,25 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
     std::fprintf(stderr, "rtl-sta: probe-check=%s\n", check);
     return false;
   };
-  auto tune = [&](uint8_t ch) {
+  auto tune = [&](uint8_t ch, const char *phase) {
     try {
       fast_retune(ch);
-      return tuned(ch);
+      return tuned(ch, phase, false, true);
     } catch (...) {
       return false;
     }
   };
   out_us = dwell_us = back_us = 0;
   return_failed = false;
-  if (!_halrf_ctx || _variant != ChipVariant::C8852C || !_pcie || _awdl_port_owned ||
-      home != 36 || target != 149 || _cur_band_type != 1 || _cur_width_mhz != 20 ||
-      !tuned(home) || !port_has_net_type(reg::MAC_AX_NET_TYPE_INFRA)) return fail("home-readback");
+  const char *invalid = nullptr;
+  if (!_halrf_ctx) invalid = "halrf";
+  else if (_variant != ChipVariant::C8852C || !_pcie) invalid = "device";
+  else if (_awdl_port_owned) invalid = "awdl";
+  else if (home != 36 || target != 149 || _cur_primary != home || _cur_center != home) invalid = "channels";
+  else if (_cur_band_type != 1) invalid = "band";
+  else if (_cur_width_mhz != 20) invalid = "width";
+  if (invalid) { probe_context(invalid); return fail("home-readback"); }
+  if (!tuned(home, "home", true, true)) return fail("home-readback");
   const uint32_t prior = _device.rtw_read32(reg::R_AX_CMAC_FUNC_EN);
   constexpr uint32_t required = kCmacRxEnable | kCmacTxEnable;
   if (prior == 0xffffffff || (prior & required) != required) return fail("tx-gate");
@@ -101,7 +185,7 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
     failure = "tx-gate";
   } else {
     auto start = Clock::now();
-    const bool visited = tune(target);
+    const bool visited = tune(target, "visit");
     out_us = elapsed(start);
     if (!muted()) {
       failure = "tx-gate";
@@ -119,14 +203,14 @@ bool HalKestrel::probe_station_channel(uint8_t home, uint8_t target, uint64_t &o
     }
     // Always try to return, even on a partial/throwing outbound tune.
     start = Clock::now();
-    const bool home_locked = tune(home);
+    const bool home_locked = tune(home, "return");
     back_us = elapsed(start);
     if (!home_locked) {
       return_failed = true;
       return fail("return-readback"); // Keep TX gated until OEM restoration.
     }
   }
-  if (!tuned(home)) { return_failed = true; return fail("return-readback"); }
+  if (!tuned(home, "return", false, false)) { return_failed = true; return fail("return-readback"); }
   const uint32_t state = _device.rtw_read32(reg::R_AX_CMAC_FUNC_EN);
   if (state == 0xffffffff || (state & kCmacRxEnable) != kCmacRxEnable) {
     return_failed = true;

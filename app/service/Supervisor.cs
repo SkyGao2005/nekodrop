@@ -136,6 +136,7 @@ public sealed partial class Supervisor : IDisposable
                 ["event"] = "state",
                 ["rtlStationTestProtocol"] = 1,
                 ["rtlCoexTestProtocol"] = 1,
+                ["rtlCoexTestRevision"] = 2,
                 ["rtlCoexTest"] = _coexTest != null,
                 ["radio"] = (_coexTest?.DisplayState ?? State).ToString().ToLowerInvariant(),
                 ["mode"] = _cfg.Mode.ToString().ToLowerInvariant(),

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rtl_sta_device.h"
+#include "rtl_sta_csa.h"
 #include "rtl_coex_pipe.h"
 #include "rtl_sta_profile.h"
 #include "wifi_sta.h"
@@ -115,6 +116,7 @@ struct Received {
 class Receiver {
   IRadio &_radio;
   const StaConfig &_cfg;
+  RtlStaDevice &_dev;
   RtlCoexPipe *_awdl;
   std::atomic<unsigned> _generation{0};
   std::mutex _mutex;
@@ -122,7 +124,8 @@ class Receiver {
   std::thread _thread;
 public:
   std::atomic<bool> done{false};
-  Receiver(IRadio &radio, const StaConfig &cfg, RtlCoexPipe *awdl) : _radio(radio), _cfg(cfg), _awdl(awdl) {}
+  Receiver(IRadio &radio, const StaConfig &cfg, RtlStaDevice &dev, RtlCoexPipe *awdl)
+      : _radio(radio), _cfg(cfg), _dev(dev), _awdl(awdl) {}
   void start() {
     _thread = std::thread([this] {
       try {
@@ -135,7 +138,14 @@ public:
           if (std::memcmp(f + 10, _cfg.bssid, 6) != 0 ||
               (!(f[4] & 1) && std::memcmp(f + 4, _cfg.mac, 6) != 0)) return;
           std::lock_guard lock(_mutex);
-          if (gen == _generation.load() && _received.size() < 256)
+          if (gen != _generation.load()) return;
+          // A full data queue must not hide a channel announcement.
+          if (rtl_sta::ap_announces_move(packet.Data, packet.RxAtrib.fcs_present, packet.RxAtrib.crc_err,
+                                         _cfg.bssid, _cfg.mac, _cfg.channel)) {
+            _dev.note_ap_channel_change();
+            return;
+          }
+          if (_received.size() < 256)
             _received.push_back({{packet.Data.begin(), packet.Data.end()}, packet.RxAtrib.fcs_present,
                                  -110 + packet.RxAtrib.rssi[0]});
         });
@@ -151,10 +161,12 @@ public:
   }
   // Odd generations exclude frames during the passive retune; an RX worker
   // that held an older DMA packet also fails the generation check above.
-  void change_generation() {
+  bool change_generation() {
     std::lock_guard lock(_mutex);
+    if (_dev.ap_channel_change()) return false;
     ++_generation;
     _received.clear();
+    return true;
   }
   ~Receiver() {
     g_devourer_should_stop = true;
@@ -210,13 +222,13 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
         [&](const uint8_t *p, size_t n) { return dev.send_awdl(p, n); },
         [&] { return dev.disarm_awdl(); }});
   }
-  Receiver rx(radio, cfg, awdl.get());
+  Receiver rx(radio, cfg, dev, awdl.get());
   rx.start();
   WifiStation station(dev, station_message);
   std::string error;
   bool started = station.start(cfg, error);
   SecureZeroMemory(cfg.psk_hex.data(), cfg.psk_hex.size());
-  if (!started) return fail(dev.restore_failed() ? "error=clear-identity" :
+  if (!started) return fail(dev.restore_failed() ? "error=clear-identity" : dev.ap_channel_change() ? "error=ap-channel-change" :
       error == "the firmware refused the station context" ? "error=station-identity" : "error=tap-start");
 
   State previous = State::Idle;
@@ -229,7 +241,7 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
   bool excursion_return_failed = false;
   std::vector<uint8_t> eth, answer;
   std::deque<Received> frames;
-  for (;;) {
+  while (!dev.ap_channel_change()) {
     auto cmd = pipe.poll();
     if (cmd == Command::Quit) break;
     if (cmd != Command::Wait) {
@@ -239,7 +251,7 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
       }
       ++probes;
       RtlStaDevice::Excursion timing{};
-      rx.change_generation();
+      if (!rx.change_generation()) break;
       const bool ok = dev.excursion(target, timing);
       rx.change_generation();
       std::printf("rtl-sta: excursion-timing home=%u target=%u out_us=%llu dwell_us=%llu back_us=%llu\n",
@@ -260,17 +272,20 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
     }
     station.tick(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
         now.time_since_epoch()).count()));
+    if (dev.ap_channel_change()) break;
     state_changed(station, previous);
     rx.take(frames);
     for (const auto &p : frames) {
-      if (station.state() == State::Failed) break;
+      if (station.state() == State::Failed || dev.ap_channel_change()) break;
       RxFrame decoded{};
       if (dev.receive(p.frame.data(), p.frame.size(), p.fcs, false, p.dbm, decoded) && station.owns(decoded)) {
         station.on_frame(decoded);
+        if (dev.ap_channel_change()) break;
         state_changed(station, previous);
       }
     }
     frames.clear();
+    if (dev.ap_channel_change()) break;
     if (station.state() == State::Failed) { result = 1; break; }
     while (station.take_addba(answer)) {
       TxRate basic;
@@ -281,6 +296,7 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
         if (!listening && !awdl->start()) { result = fail("error=coex-pipe"); break; }
         listening = true;
         if (const char *error = awdl->poll()) {
+          if (dev.ap_channel_change()) break;
           if (std::string_view(error) != "error=coex-link-lost" || !awdl->active()) { result = fail(error); break; }
           // awdld closes its radio link before the service closes station stdin.
           if (!awdl->stop()) { result = fail("error=coex-identity"); break; }
@@ -294,7 +310,7 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
       }
       // Bounded drains give the RX and shutdown paths time even on a busy TAP.
       bool tap_ok = true;
-      for (int i = 0; i < 32; ++i) {
+      for (int i = 0; i < 32 && !dev.ap_channel_change(); ++i) {
         tap_ok = station.tap().read(eth, i == 0 ? 2 : 0);
         if (!tap_ok || eth.empty()) break;
         station.on_ethernet(eth.data(), eth.size());
@@ -304,6 +320,7 @@ int serve(IRadio &radio, ControlPipe &pipe, StaConfig &cfg, Mode mode, uint8_t t
       Sleep(2);
     }
   }
+  if (dev.ap_channel_change()) result = fail("error=ap-channel-change");
   report_data(station);
   if (awdl) {
     if (!awdl->stop()) result = fail("error=coex-identity");

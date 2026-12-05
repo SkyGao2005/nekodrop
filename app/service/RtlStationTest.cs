@@ -27,7 +27,7 @@ public sealed partial class Supervisor
         "rtl-sta: error=profile" or "rtl-sta: error=proxy-open" or "rtl-sta: error=wrong-card" or
         "rtl-sta: error=radio-create" or "rtl-sta: error=radio-exception" or "rtl-sta: error=clear-identity" or
         "rtl-sta: error=station-identity" or "rtl-sta: error=tap-start" or "rtl-sta: error=radio-rx-stopped" or
-        "rtl-sta: error=session-timeout" or "rtl-sta: error=tap-read" or
+        "rtl-sta: error=session-timeout" or "rtl-sta: error=tap-read" or "rtl-sta: error=ap-channel-change" or
         "rtl-sta: error=ap-not-heard" or "rtl-sta: error=ap-security" or "rtl-sta: error=authentication-timeout" or
         "rtl-sta: error=authentication-refused" or "rtl-sta: error=association-timeout" or
         "rtl-sta: error=association-refused" or "rtl-sta: error=handshake-timeout" or "rtl-sta: error=ap-disconnected" or
@@ -87,10 +87,11 @@ public sealed partial class Supervisor
             var tap = StationTap.Find(out var radioId, _cfg.StationTapId);
             if (tap == null || !Guid.TryParse(tap.Id, out tapId)) return "need_tap";
             var initial = Wlan.Current(out var why, readKey: false, interfaceId: wifi);
-            if (initial == null || why != "" || initial.Security != "WPA2-Personal" || !RtlTestChannel(initial.Channel))
+            if (initial == null || why != "" || initial.Security != "WPA2-Personal" || initial.Channel <= 0)
                 return "need_wpa2_aes_channel";
             var trial = RtlTestPlan(coex, initial.Channel);
             if (trial == RtlTrial.Unsupported) return $"need_same_channel channel={initial.Channel}";
+            if (!RtlTestChannel(initial.Channel)) return "need_wpa2_aes_channel";
             var exe = Path.Combine(_root, "radio", "nekodrop-radio-rtl.exe");
             if (!File.Exists(exe)) return "radio_missing";
             if (trial == RtlTrial.SameChannel && !File.Exists(Path.Combine(_root, "awdl", "awdld.exe"))) return "awdld_missing";

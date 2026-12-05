@@ -6,7 +6,51 @@ $name = if ($Coex) { 'coex' } else { 'station' }
 $log = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) ("nekodrop-$name-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '.txt')
 function Report([string]$text) {
     Write-Host $text
-    Add-Content -LiteralPath $log -Value ((Get-Date -Format 'HH:mm:ss') + ' ' + $text) -Encoding UTF8
+    $stamp = if ($Coex) { [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [Globalization.CultureInfo]::InvariantCulture) } else { Get-Date -Format 'HH:mm:ss' }
+    Add-Content -LiteralPath $log -Value ($stamp + ' ' + $text) -Encoding UTF8
+}
+function Get-RtlTimeZoneState {
+    $zone = $registryZone = $offset = $auto = $location = 'unknown'
+    try {
+        # .NET Framework caches Local for the life of this PowerShell process.
+        [TimeZoneInfo]::ClearCachedData()
+        $local = [TimeZoneInfo]::Local
+        if ($local.Id -match '^[a-zA-Z0-9 ._()+-]{1,128}$') { $zone = $local.Id }
+        $offset = [int]($local.GetUtcOffset([DateTimeOffset]::UtcNow).TotalMinutes)
+    } catch {}
+    try {
+        $key = [string][Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\TimeZoneInformation', 'TimeZoneKeyName', '')
+        $key = $key.TrimEnd([char]0)
+        if ($key -match '^[a-zA-Z0-9 ._()+-]{1,128}$') { $registryZone = $key }
+    } catch {}
+    try {
+        $start = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\tzautoupdate', 'Start', $null)
+        if ($start -is [int] -and $start -ge 0 -and $start -le 4) { $auto = $start }
+    } catch {}
+    try {
+        $value = [Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location', 'Value', '')
+        if ($value -in 'Allow','Deny') { $location = $value }
+    } catch {}
+    return "zone=[$zone] registry_zone=[$registryZone] offset_minutes=$offset tzautoupdate_start=$auto device_location=$location"
+}
+function Write-RtlTimeZoneSample($monitor, [string]$phase = 'sample') {
+    if ($phase -eq 'sample' -and $monitor.clock.ElapsedMilliseconds -lt 1000) { return }
+    $monitor.clock.Restart()
+    $snapshot = Get-RtlTimeZoneState
+    if ($phase -ne 'sample' -or $snapshot -cne $monitor.last) {
+        Report "windows-time-zone: phase=$phase $snapshot"
+        $monitor.last = $snapshot
+    }
+}
+function Wait-RtlReportLine($pending, [datetime]$deadline, $monitor) {
+    do {
+        $left = [Math]::Max(1, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+        if (!$monitor) { return $pending.Wait($left) }
+        Write-RtlTimeZoneSample $monitor
+        # Keep the same pending read even when the radio sends nothing during a swap.
+        if ($pending.Wait([Math]::Min(1000, $left))) { return $true }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    return $false
 }
 Write-Host '先确认电脑已连上你自己的 Wi-Fi，或者你有权测试的 Wi-Fi（WPA2 个人版、AES）。'
 if ($Coex) {
@@ -17,6 +61,7 @@ if ($Coex) {
 }
 Write-Host '结束后会自动把网卡交还 Windows。想提前停止，可以直接关掉这个窗口。'
 $pipe = $null
+$zoneMonitor = $null
 try {
     if ((Read-Host '确认测试这个 Wi-Fi 请输入 Y 并按回车；其他输入会退出') -ine 'Y') { return }
     $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', 'nekodrop', [IO.Pipes.PipeDirection]::InOut,
@@ -49,7 +94,9 @@ public static class RtlStationPipeOwner {
     } while ($state.event -ne 'state' -and [DateTime]::UtcNow -lt $helloDeadline)
     if ($state.event -ne 'state') { throw 'service_unavailable' }
     if ($Coex) {
-        if ($state.rtlCoexTestProtocol -ne 1) { throw 'install_test_build' }
+        if ($state.rtlCoexTestProtocol -ne 1 -or $state.rtlCoexTestRevision -ne 2) { throw 'install_test_build' }
+        $zoneMonitor = @{ clock = [Diagnostics.Stopwatch]::StartNew(); last = $null }
+        Write-RtlTimeZoneSample $zoneMonitor 'before-request'
         $writer.WriteLine('{"do":"rtl-coex-test"}')
         Report 'Coexistence test requested.'
     } else {
@@ -62,12 +109,14 @@ public static class RtlStationPipeOwner {
     $deadline = [DateTime]::UtcNow.AddMinutes($minutes)
     while ([DateTime]::UtcNow -lt $deadline) {
         $line = $reader.ReadLineAsync()
-        $remaining = [Math]::Max(1, [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-        if (!$line.Wait($remaining)) { throw 'service_timeout' }
+        if (!(Wait-RtlReportLine $line $deadline $zoneMonitor)) { throw 'service_timeout' }
         if ($null -eq $line.Result) { throw 'service_unavailable' }
         $event = $line.Result | ConvertFrom-Json
         if ($event.event -eq 'log' -and ($event.line.StartsWith('rtl-sta: ') -or ($Coex -and $event.line.StartsWith('rtl-coex: ')))) {
             Report $event.line
+            if ($zoneMonitor -and $event.line -eq 'rtl-sta: windows_driver_restored') {
+                Write-RtlTimeZoneSample $zoneMonitor 'windows-driver-restored'
+            }
             if ($event.line -like 'rtl-coex: channel-probe*') {
                 Write-Host '检测到路由器在 36。请保持窗口打开，这一轮全自动，不用打开手机。'
             }
@@ -100,6 +149,11 @@ public static class RtlStationPipeOwner {
     }
 } finally {
     if ($pipe) { $pipe.Dispose() }
+    if ($zoneMonitor) {
+        Write-Host '正在观察测试结束后 5 秒内的 Windows 时区变化。'
+        for ($i = 0; $i -lt 5; $i++) { Start-Sleep -Seconds 1; Write-RtlTimeZoneSample $zoneMonitor }
+        Write-RtlTimeZoneSample $zoneMonitor 'end-of-observation'
+    }
     if (Test-Path -LiteralPath $log) { Write-Host "已结束。请把这个桌面文件发给开发者：$log" }
     [void](Read-Host '按回车关闭窗口')
 }

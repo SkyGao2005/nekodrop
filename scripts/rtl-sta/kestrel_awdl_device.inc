@@ -18,8 +18,18 @@ bool RtlKestrelDevice::SendConcurrentAwdl(const uint8_t *packet, size_t len) {
 
 bool RtlKestrelDevice::ProbeStationChannel(uint8_t target, uint64_t &out, uint64_t &dwell,
                                           uint64_t &back, bool &return_failed) {
-  if (!_infra_identity || !_tx_up || _awdl_ready || _device.is_usb() ||
-      _variant != kestrel::ChipVariant::C8852C || _channel.ChannelWidth != CHANNEL_WIDTH_20 ||
-      _channel.Band == 6 || _channel.Channel != 36 || target != 149) return false;
+  const char *invalid = nullptr;
+  if (!_tx_up || _device.is_usb() || _variant != kestrel::ChipVariant::C8852C) invalid = "device";
+  else if (!_infra_identity) invalid = "port";
+  else if (_awdl_ready) invalid = "awdl";
+  else if (_channel.ChannelWidth != CHANNEL_WIDTH_20) invalid = "width";
+  else if (_channel.Band == 6) invalid = "band";
+  else if (_channel.Channel != 36 || target != 149) invalid = "channels";
+  if (invalid) {
+    out = dwell = back = 0;
+    return_failed = false;
+    std::fprintf(stderr, "rtl-sta: probe-context=%s\nrtl-sta: probe-check=home-readback\n", invalid);
+    return false;
+  }
   return _hal.probe_station_channel(_channel.Channel, target, out, dwell, back, return_failed);
 }

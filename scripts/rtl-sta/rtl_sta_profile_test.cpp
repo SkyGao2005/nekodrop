@@ -1,10 +1,57 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "rtl_sta_profile.h"
+#include "rtl_sta_csa.h"
 
 #include <cassert>
 #include <string>
+#include <vector>
+
+static void test_channel_switch_announcements() {
+  const uint8_t ap[]{2, 1, 2, 3, 4, 5}, own[]{2, 6, 7, 8, 9, 10};
+  auto frame = [&](uint8_t subtype, std::initializer_list<uint8_t> body) {
+    std::vector<uint8_t> f(subtype == 0xd0 ? 24 : 36);
+    f[0] = subtype;
+    std::fill_n(f.begin() + 4, 6, 0xff);
+    std::copy_n(ap, 6, f.begin() + 10);
+    std::copy_n(ap, 6, f.begin() + 16);
+    f.insert(f.end(), body.begin(), body.end());
+    return f;
+  };
+  auto moved = [&](const auto &f, bool fcs = false, bool crc = false) {
+    return rtl_sta::ap_announces_move(f, fcs, crc, ap, own, 36);
+  };
+  auto b = frame(0x80, {0, 1, 'x', 37, 3, 1, 149, 0});
+  assert(moved(b) && !moved(b, false, true));
+  b.insert(b.end(), {0, 0x35, 0x13, 0x28});
+  assert(moved(b, true) && !moved(b));
+  for (unsigned offset : {1, 4, 10, 16, 22}) {
+    b[offset] ^= 1;
+    assert(!moved(b, true));
+    b[offset] ^= 1;
+  }
+  auto p = frame(0x50, {60, 4, 0, 115, 44, 2});
+  std::copy_n(own, 6, p.begin() + 4);
+  assert(moved(p));
+  p[7] ^= 2;
+  assert(!moved(p));
+  assert(moved(frame(0xd0, {0, 4, 37, 3, 1, 44, 1})));
+  assert(moved(frame(0xd0, {4, 4, 1, 115, 44, 1})));
+  assert(!moved(frame(0xd0, {1, 4, 37, 3, 1, 44, 1})));
+  assert(!moved(frame(0x80, {37, 3, 1, 36, 0}))); // Same primary channel.
+  assert(!moved(frame(0x80, {37, 4, 1, 44, 0, 0})));
+  assert(!moved(frame(0x80, {37, 3, 7, 44, 0})));
+  assert(!moved(frame(0x80, {37, 3, 0, 0, 0})));
+  assert(!moved(frame(0x80, {37, 3, 1, 44, 0, 60, 4, 0, 115, 48, 0})));
+  auto data = frame(0x08, {37, 3, 1, 44, 0});
+  assert(!moved(data));
+  for (size_t i = 0; i < 36; ++i) {
+    p.resize(i);
+    assert(!moved(p));
+  }
+}
 
 int main() {
+  test_channel_switch_announcements();
   const std::string text =
       "ssid= lobby=5G \r\nbssid=00:11:22:33:44:55\r\nchannel=149\r\npsk=" +
       std::string(64, 'A') + "\r\nmac=02:11:22:33:44:66\r\ntap={ab123456-1111-1111-1111-123456789abc}\r\n";
